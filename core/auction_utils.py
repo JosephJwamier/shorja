@@ -132,13 +132,37 @@ def create_winner_reservation(auction, winning_bid):
     return reservation
 
 
+def broadcast_auction_room(auction_id, event, data):
+    """Tells every screen open on this auction (AuctionConsumer's room)
+    that its state changed: started, ended, cancelled. A screen that missed
+    it re-reads the auction when its socket reconnects."""
+    try:
+        from asgiref.sync import async_to_sync
+        from channels.layers import get_channel_layer
+        layer = get_channel_layer()
+        if layer is None:
+            return
+        async_to_sync(layer.group_send)(f'auction_{auction_id}', {
+            'type': 'auction_update', 'auction_id': auction_id, 'event': event, 'data': data,
+        })
+    except Exception:
+        import logging
+        logging.getLogger(__name__).exception('auction room broadcast failed (%s)', event)
+
+
 def broadcast_live_auction_ended(auction, reservation):
     """
-    Notify anyone watching the live session that this live-broadcast quick
-    auction has settled — called by end_early, process_ended_auctions, and
-    tasks.finalize_live_auction so all three report the result identically.
-    No-op for a regular (non-live) auction.
+    Notify anyone watching that this auction has settled — called by
+    end_early, process_ended_auctions, and tasks.finalize_live_auction so
+    all three report the result identically. The auction's own page hears
+    it for every auction; a live broadcast's room only for a live one.
     """
+    broadcast_auction_room(auction.id, 'auction_ended', {
+        'status': auction.status,
+        'winner_id': auction.winner_id,
+        'winner_username': auction.winner.username if auction.winner else None,
+        'final_price': str(auction.current_price),
+    })
     if not auction.live_session_id:
         return
 

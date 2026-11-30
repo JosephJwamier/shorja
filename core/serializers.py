@@ -83,6 +83,24 @@ def check_username(value):
     return value
 
 
+def auction_starting_price_floor(value):
+    """An auction opens at no less than settings.AUCTION_MIN_STARTING_PRICE
+    (and never under the price floor of any sale)."""
+    value = at_least_min_price(value)
+    floor = Decimal(str(settings.AUCTION_MIN_STARTING_PRICE))
+    if value is not None and value < floor:
+        raise serializers.ValidationError('أقل سعر افتتاحي للمزاد %s د.ع' % '{:,.0f}'.format(floor))
+    return value
+
+
+def auction_increment_floor(value):
+    """Every bid adds at least settings.AUCTION_MIN_INCREMENT."""
+    floor = Decimal(str(settings.AUCTION_MIN_INCREMENT))
+    if value is not None and value < floor:
+        raise serializers.ValidationError('أقل زيادة للمزايدة %s د.ع' % '{:,.0f}'.format(floor))
+    return value
+
+
 def at_least_min_price(value):
     """No sale below settings.MIN_ITEM_PRICE (see store_badges.store_stats)."""
     floor = Decimal(str(settings.MIN_ITEM_PRICE))
@@ -1010,13 +1028,40 @@ class AuctionListingSerializer(serializers.ModelSerializer):
     bids = BidSerializer(many=True, read_only=True)
     bid_count = serializers.SerializerMethodField()
     time_remaining = serializers.SerializerMethodField()
+    is_reminder_set = serializers.SerializerMethodField()
+    my_auto_bid = serializers.SerializerMethodField()
 
     class Meta:
         model = AuctionListing
         fields = ['id', 'item', 'starting_price', 'current_price',
                   'minimum_increment', 'bid_deposit', 'start_time',
                   'end_time', 'status', 'winner', 'bids', 'bid_count',
-                  'time_remaining', 'created_at']
+                  'time_remaining', 'created_at', 'is_reminder_set', 'my_auto_bid']
+
+    def _viewer(self):
+        request = self.context.get('request')
+        user = getattr(request, 'user', None)
+        return user if user is not None and user.is_authenticated else None
+
+    def get_is_reminder_set(self, obj):
+        """«ذكّرني» already asked, and not yet sent."""
+        user = self._viewer()
+        if user is None:
+            return False
+        if hasattr(obj, '_reminder_set'):  # annotated by AuctionViewSet
+            return obj._reminder_set
+        return obj.reminders.filter(user=user, sent_at__isnull=True).exists()
+
+    def get_my_auto_bid(self, obj):
+        """The viewer's own auto-bid ceiling, if one is still bidding."""
+        user = self._viewer()
+        if user is None:
+            return None
+        if hasattr(obj, '_my_auto_bids'):  # prefetched by AuctionViewSet
+            row = obj._my_auto_bids[0] if obj._my_auto_bids else None
+        else:
+            row = obj.auto_bids.filter(user=user, is_active=True).first()
+        return {'max_amount': str(row.max_amount), 'is_active': True} if row else None
 
     def get_bid_count(self, obj):
         return len(obj.bids.all())
@@ -1057,12 +1102,12 @@ class AuctionListingCreateSerializer(serializers.ModelSerializer):
     def validate_starting_price(self, value):
         if value <= Decimal('0'):
             raise serializers.ValidationError('السعر الافتتاحي أكبر من صفر')
-        return at_least_min_price(value)
+        return auction_starting_price_floor(value)
 
     def validate_minimum_increment(self, value):
         if value <= Decimal('0'):
             raise serializers.ValidationError('الحد الأدنى للزيادة أكبر من صفر')
-        return value
+        return auction_increment_floor(value)
 
     def validate_bid_deposit(self, value):
         if value < Decimal('0'):
@@ -2070,17 +2115,39 @@ class MessageSerializer(serializers.ModelSerializer):
     attachment_url = serializers.SerializerMethodField()
     can_edit = serializers.SerializerMethodField()
     can_delete = serializers.SerializerMethodField()
+    can_delete_for_everyone = serializers.SerializerMethodField()
     is_redeemed = serializers.SerializerMethodField()
+    reply_to = serializers.SerializerMethodField()
+    offer_expires_at = serializers.SerializerMethodField()
 
     class Meta:
         model = Message
         fields = [
             'id', 'chat', 'sender', 'sender_name', 'message_type',
-            'content', 'offer_amount', 'offer_quantity', 'offer_variant', 'offer_status', 'attachment_url',
-            'is_read', 'is_deleted_by_sender', 'is_deleted_by_receiver',
-            'created_at', 'edited_at', 'can_edit', 'can_delete', 'is_redeemed'
+            'content', 'offer_amount', 'offer_quantity', 'offer_variant', 'offer_status',
+            'offer_expires_at', 'attachment_url',
+            'is_read', 'is_deleted_by_sender', 'is_deleted_by_receiver', 'is_deleted_for_everyone',
+            'created_at', 'edited_at', 'can_edit', 'can_delete', 'can_delete_for_everyone',
+            'is_redeemed', 'reply_to',
         ]
         read_only_fields = ['sender', 'message_type', 'offer_variant', 'created_at', 'edited_at']
+
+    def get_reply_to(self, obj):
+        from .chat_utils import reply_preview
+        return reply_preview(obj)
+
+    def get_offer_expires_at(self, obj):
+        from .chat_utils import offer_expires_at
+        return offer_expires_at(obj)
+
+    def get_can_delete_for_everyone(self, obj):
+        request = self.context.get('request')
+        if not request or not obj.sender_id or obj.sender_id != request.user.id:
+            return False
+        if obj.is_deleted_for_everyone or obj.message_type not in ('user', 'image'):
+            return False
+        window = timezone.timedelta(minutes=settings.CHAT_DELETE_FOR_EVERYONE_MINUTES)
+        return obj.created_at > timezone.now() - window
 
     def get_is_redeemed(self, obj):
         return hasattr(obj, 'redeemed_in_reservation')
@@ -2102,6 +2169,7 @@ class MessageSerializer(serializers.ModelSerializer):
         return (
                 obj.sender == request.user and
                 obj.message_type == 'user' and
+                not obj.is_deleted_for_everyone and
                 obj.created_at > time_limit
         )
 
@@ -2122,6 +2190,8 @@ class MessageCreateSerializer(serializers.Serializer):
     # so an HTML page sent as "image/png" was stored as chat_attachments/x.html
     # and Caddy served it as text/html on api.shorjeh.com, the admin's origin.
     attachment = serializers.ImageField(required=False, allow_null=True)
+    # «ردّ على»: a message of the same chat (checked in the view).
+    reply_to = serializers.IntegerField(required=False, allow_null=True)
 
     # Formats Pillow decoded, mapped to the only extensions we will write.
     # The extension is what Caddy picks the Content-Type from, so it must
@@ -2186,15 +2256,37 @@ class ChatSerializer(serializers.ModelSerializer):
             logo_url = request.build_absolute_uri(obj.store.logo.url) if request else obj.store.logo.url
         return {'id': obj.store.id, 'name': obj.store.name, 'logo_url': logo_url}
 
+    def _latest_by_id(self):
+        """The latest messages of every chat on this page, fetched once.
+        ChatViewSet.get_queryset annotates each chat with `latest_message_id`
+        (the last one this viewer can see); without it (a single chat), the
+        row reads its own."""
+        cache = self.context.setdefault('_latest_messages', {})
+        if cache:
+            return cache
+        rows = getattr(self.parent, 'instance', None) if self.parent is not None else None
+        ids = [getattr(c, 'latest_message_id', None) for c in (rows or [])]
+        ids = [i for i in ids if i]
+        if ids:
+            cache.update({m.id: m for m in Message.objects.filter(id__in=ids).select_related('sender')})
+        return cache
+
     def get_latest_message(self, obj):
-        latest = obj.messages.filter(
-            is_deleted_by_sender=False,
-            is_deleted_by_receiver=False
-        ).select_related('sender').last()
+        from .chat_utils import preview_text
+        latest_id = getattr(obj, 'latest_message_id', None)
+        if latest_id is not None:
+            latest = self._latest_by_id().get(latest_id) or Message.objects.filter(
+                id=latest_id).select_related('sender').first()
+        else:
+            request = self.context.get('request')
+            qs = obj.messages.select_related('sender')
+            if request and request.user.is_authenticated:
+                qs = qs.exclude(sender=request.user, is_deleted_by_sender=True)
+            latest = qs.order_by('-created_at', '-id').first()
         if latest:
             return {
                 'id': latest.id,
-                'content': latest.content,
+                'content': preview_text(latest),
                 'type': latest.message_type,
                 'sender': latest.sender.username if latest.sender else 'System',
                 'created_at': latest.created_at,
@@ -2203,6 +2295,9 @@ class ChatSerializer(serializers.ModelSerializer):
         return None
 
     def get_unread_count(self, obj):
+        annotated = getattr(obj, 'unread_count_for_viewer', None)
+        if annotated is not None:
+            return annotated
         request = self.context.get('request')
         if not request or not request.user:
             return 0
@@ -2265,6 +2360,7 @@ class ChatDetailSerializer(serializers.ModelSerializer):
     unread_count = serializers.SerializerMethodField()
     other_user = serializers.SerializerMethodField()
     other_user_online = serializers.SerializerMethodField()
+    other_user_last_seen = serializers.SerializerMethodField()
     blocked_by_me = serializers.SerializerMethodField()
     can_message = serializers.SerializerMethodField()
     is_support = serializers.SerializerMethodField()
@@ -2274,7 +2370,7 @@ class ChatDetailSerializer(serializers.ModelSerializer):
         model = Chat
         fields = [
             'id', 'item', 'store', 'buyer', 'seller', 'other_user',
-            'other_user_online', 'messages', 'has_more_messages',
+            'other_user_online', 'other_user_last_seen', 'messages', 'has_more_messages',
             'unread_count', 'is_active',
             'is_support', 'is_own_store', 'blocked_by_me', 'can_message', 'created_at', 'updated_at'
         ]
@@ -2316,11 +2412,11 @@ class ChatDetailSerializer(serializers.ModelSerializer):
 
     def _visible_messages(self, obj):
         request = self.context.get('request')
-        messages = obj.messages.all()
+        messages = obj.messages.select_related('sender', 'reply_to__sender', 'redeemed_in_reservation')
 
         if request and request.user:
             if request.user == obj.buyer:
-                messages = messages.filter(is_deleted_by_receiver=False)
+                messages = messages.exclude(sender=obj.seller, is_deleted_by_receiver=True)
             elif request.user == obj.seller:
                 messages = messages.exclude(
                     sender=obj.buyer,
@@ -2355,6 +2451,13 @@ class ChatDetailSerializer(serializers.ModelSerializer):
         other = obj.get_other_user(request.user)
         return UserSerializer(other, context=self.context).data
 
+    def get_other_user_last_seen(self, obj):
+        """When the other side last opened or left a chat — «آخر ظهور»."""
+        request = self.context.get('request')
+        if not request or not request.user.is_authenticated:
+            return None
+        return obj.get_other_user(request.user).last_seen_at
+
     def get_other_user_online(self, obj):
         """Whether the other participant currently has this exact chat open
         over a WebSocket — reuses the presence cache ChatConsumer already
@@ -2372,7 +2475,8 @@ class ChatDetailSerializer(serializers.ModelSerializer):
 class ChatCreateSerializer(serializers.Serializer):
     """Serializer for creating/getting a chat"""
     item_id = serializers.IntegerField()
-    initial_message = serializers.CharField(required=False, allow_blank=True)
+    initial_message = serializers.CharField(required=False, allow_blank=True, default='',
+                                            max_length=MessageCreateSerializer.MAX_LENGTH)
 
     def validate_item_id(self, value):
         try:
@@ -3546,8 +3650,9 @@ class QuickLiveAuctionSerializer(serializers.Serializer):
     A minimal backing Item is created the same way (see _create_quick_live_item)."""
     title = serializers.CharField(max_length=200)
     starting_price = serializers.DecimalField(max_digits=14, decimal_places=2, min_value=Decimal('0.01'),
-                                              validators=[at_least_min_price])
-    minimum_increment = serializers.DecimalField(max_digits=14, decimal_places=2, min_value=Decimal('0.01'))
+                                              validators=[auction_starting_price_floor])
+    minimum_increment = serializers.DecimalField(max_digits=14, decimal_places=2, min_value=Decimal('0.01'),
+                                                 validators=[auction_increment_floor])
     bid_deposit = serializers.DecimalField(max_digits=14, decimal_places=2, min_value=Decimal('0.00'))
     quantity = serializers.IntegerField(default=1, min_value=1)
     category_id = serializers.IntegerField(required=False, allow_null=True)
@@ -3602,7 +3707,8 @@ class LiveAuctionSerializer(serializers.ModelSerializer):
 class StoreChatCreateSerializer(serializers.Serializer):
     """Create or get a direct (store-level) chat with a store"""
     store_id = serializers.IntegerField()
-    initial_message = serializers.CharField(required=False, allow_blank=True)
+    initial_message = serializers.CharField(required=False, allow_blank=True, default='',
+                                            max_length=MessageCreateSerializer.MAX_LENGTH)
 
     def validate_store_id(self, value):
         try:

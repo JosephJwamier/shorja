@@ -34,6 +34,8 @@ from .services.withdrawals import (
     reject_withdrawal, tell_reviewers, withdrawal_refusal,
 )
 from .services.blocking import CANNOT_MESSAGE, NOT_FOR_YOU, blocked_between, seller_refuses
+from .money_text import iqd
+from .services.auto_bids import bid_ceiling, record_bid, run_auto_bids
 from .services.support import SUPPORT_USERNAME, start_support_chat
 from .services.moderation import archive_item, resolve_report, ReportResolutionError
 from .api_errors import server_error
@@ -43,6 +45,7 @@ from .one_at_a_time import one_at_a_time
 
 logger = logging.getLogger(__name__)
 from .models import get_or_create_wallet
+from .models import AuctionReminder, AutoBid
 from rest_framework import viewsets, status, filters, mixins
 from rest_framework.decorators import action
 from rest_framework.response import Response
@@ -50,7 +53,7 @@ from rest_framework.permissions import IsAuthenticated, AllowAny,IsAdminUser
 from rest_framework.pagination import PageNumberPagination
 from django_filters.rest_framework import DjangoFilterBackend
 from django.db import transaction, IntegrityError
-from django.db.models import Q, Count, F, Exists, OuterRef, Prefetch, Value
+from django.db.models import Q, Count, F, Exists, OuterRef, Prefetch, Subquery, Value
 from django.db.models.functions import Greatest
 from django.core.cache import cache
 from django.shortcuts import get_object_or_404
@@ -901,7 +904,7 @@ class ItemViewSet(viewsets.ModelViewSet):
 
         return Response({
             'success': False,
-            'message': 'بيانات غير صالحة',
+            'message': _first_error_message(serializer.errors),
             'errors': serializer.errors
         }, status=status.HTTP_400_BAD_REQUEST)
 
@@ -985,7 +988,7 @@ class ItemViewSet(viewsets.ModelViewSet):
 
         return Response({
             'success': False,
-            'message': 'بيانات غير صالحة',
+            'message': _first_error_message(serializer.errors),
             'errors': serializer.errors
         }, status=status.HTTP_400_BAD_REQUEST)
 
@@ -1391,6 +1394,7 @@ from .notifications import (
     notify_delivery_refused,
     notify_cash_collected,
     notify_auction_won,
+    notify_auto_bids_exhausted,
     notify_dispute_created,
     notify_report_submitted,
     notify_report_reviewed,
@@ -1451,6 +1455,14 @@ class AuctionViewSet(viewsets.ReadOnlyModelViewSet):
                 mine = Q(item__owner=user) | Q(Exists(Bid.objects.filter(
                     auction=OuterRef('pk'), bidder=user))) if user.is_authenticated else Q(pk__in=[])
                 queryset = queryset.filter(Q(item__owner__is_active=True) | mine)
+            if user.is_authenticated:
+                # The viewer's «ذكّرني» and auto-bid, fetched once for the
+                # whole page instead of two queries per auction
+                # (AuctionListingSerializer.get_is_reminder_set/get_my_auto_bid).
+                queryset = queryset.annotate(_reminder_set=Exists(AuctionReminder.objects.filter(
+                    auction=OuterRef('pk'), user=user, sent_at__isnull=True))).prefetch_related(
+                    Prefetch('auto_bids', queryset=AutoBid.objects.filter(user=user, is_active=True),
+                             to_attr='_my_auto_bids'))
         if self.request.query_params.get('active_only') == 'true':
             now = timezone.now()
             queryset = queryset.filter(
@@ -1541,20 +1553,16 @@ class AuctionViewSet(viewsets.ReadOnlyModelViewSet):
                 if bid_amount < minimum_bid:
                     return Response({
                         'success': False,
-                        'message': f'أقل مزايدة {minimum_bid} د.ع، والسعر الحالي {auction.current_price} د.ع'
+                        'message': f'أقل مزايدة {iqd(minimum_bid)}، والسعر الحالي {iqd(auction.current_price)}'
                     }, status=status.HTTP_400_BAD_REQUEST)
 
-                # A slip of the thumb, or a bid nobody means to pay, ends the
-                # auction for everyone else.
-                ceiling = max(auction.current_price * 5,
-                              auction.current_price + Decimal('1000000'), minimum_bid)
+                ceiling = bid_ceiling(auction, minimum_bid)
                 if bid_amount > ceiling:
                     return Response({
                         'success': False,
-                        'message': f'المزايدة كبيرة جداً — أعلى ما يمكن الآن {ceiling:,.0f} د.ع'
+                        'message': f'المزايدة كبيرة جداً — أعلى ما يمكن الآن {iqd(ceiling)}'
                     }, status=status.HTTP_400_BAD_REQUEST)
 
-                # Check if user has already placed a higher or equal bid
                 existing_bid = Bid.objects.filter(
                     auction=auction,
                     bidder=request.user
@@ -1563,159 +1571,38 @@ class AuctionViewSet(viewsets.ReadOnlyModelViewSet):
                 if existing_bid and existing_bid.amount >= bid_amount:
                     return Response({
                         'success': False,
-                        'message': f'مزايدتك الحالية {existing_bid.amount} د.ع، زايد بأكثر منها'
+                        'message': f'مزايدتك الحالية {iqd(existing_bid.amount)}، زايد بأكثر منها'
                     }, status=status.HTTP_400_BAD_REQUEST)
 
-                # Check if this bidder already paid the deposit for this auction
-                already_paid_deposit = Bid.objects.filter(
-                    auction=auction,
-                    bidder=request.user,
-                    deposit_paid=True
-                ).exists()
+                # The bid itself, then every auto-bid ceiling still above it
+                # answers in turn (services.auto_bids).
+                placed = [record_bid(auction, request.user, bid_amount)]
+                answered, exhausted = run_auto_bids(auction)
+                placed += answered
+                bid = placed[0].bid
 
-                # Charge bid deposit on first bid only
-                if not already_paid_deposit and auction.bid_deposit > 0:
-                    debit_balance(
-                        user=request.user,
-                        amount=auction.bid_deposit,
-                        transaction_type='deposit',
-                        auction=auction
-                    )
+            for p in placed:
+                self._announce_bid(auction, p)
+            notify_auto_bids_exhausted(auction, exhausted)
 
-                # Get previous winning bidder before creating new bid
-                previous_winning_bid = Bid.objects.filter(
-                    auction=auction,
-                    is_winning=True
-                ).first()
+            still_winning = placed[-1].bid.bidder_id == request.user.id
+            if still_winning:
+                message = f'قُبلت مزايدتك {iqd(bid_amount)} وأنت الأعلى الآن'
+            else:
+                message = (f'قُبلت مزايدتك {iqd(bid_amount)}، لكن مزايداً وضع حداً أعلى '
+                           f'فتجاوزك تلقائياً. الأعلى الآن {iqd(auction.current_price)}')
 
-                # Create the bid — deposit_paid reflects whether deposit was charged
-                bid = Bid.objects.create(
-                    auction=auction,
-                    bidder=request.user,
-                    amount=bid_amount,
-                    deposit_paid=(already_paid_deposit or auction.bid_deposit > 0),
-                    is_winning=True
-                )
-
-                # Update all previous bids to not winning
-                Bid.objects.filter(
-                    auction=auction
-                ).exclude(id=bid.id).update(is_winning=False)
-
-                # Update auction current price
-                old_price = auction.current_price
-                auction.current_price = bid_amount
-                auction.save()
-
-                # Get all users who have bid on this auction (to notify them)
-                previous_bidders = Bid.objects.filter(
-                    auction=auction
-                ).exclude(bidder=request.user).values_list('bidder_id', flat=True).distinct()
-
-            # === REAL-TIME NOTIFICATIONS ===
-
-            # 1. Notify the BIDDER (you) that you're now winning
-            send_websocket_notification(
-                user_id=request.user.id,
-                notification_type='bid_confirmed',
-                title='أنت الأعلى مزايدة',
-                message=f'مزايدتك {bid_amount} د.ع هي الأعلى على {auction.item.title}',
-                data={
-                    'auction_id': auction.id,
-                    'item_id': auction.item.id,
-                    'item_title': auction.item.title,
-                    'bid_id': bid.id,
-                    'your_bid': str(bid_amount),
-                    'is_winning': True,
-                    'minimum_next_bid': str(auction.current_price + auction.minimum_increment),
-                    'time_remaining': self._calculate_time_remaining(auction)
-                }
-            )
-
-            # 2. Notify the item owner about new bid
-            send_websocket_notification(
-                user_id=auction.item.owner.id,
-                notification_type='new_bid',
-                title='مزايدة جديدة على مزادك',
-                message=f'زايد {request.user.username} بمبلغ {bid_amount} د.ع على {auction.item.title}',
-                data={
-                    'auction_id': auction.id,
-                    'item_id': auction.item.id,
-                    'item_title': auction.item.title,
-                    'bid_id': bid.id,
-                    'bid_amount': str(bid_amount),
-                    'previous_price': str(old_price),
-                    'bidder_username': request.user.username,
-                    'bidder_id': request.user.id,
-                    'minimum_next_bid': str(auction.current_price + auction.minimum_increment),
-                    'time_remaining': self._calculate_time_remaining(auction)
-                }
-            )
-
-            # 3. Notify the previous winning bidder that they've been outbid
-            if previous_winning_bid and previous_winning_bid.bidder != request.user:
-                send_websocket_notification(
-                    user_id=previous_winning_bid.bidder.id,
-                    notification_type='outbid',
-                    title='تجاوزك مزايد آخر',
-                    message=f'تجاوز مزايد آخر مزايدتك {previous_winning_bid.amount} د.ع على {auction.item.title}',
-                    data={
-                        'auction_id': auction.id,
-                        'item_id': auction.item.id,
-                        'item_title': auction.item.title,
-                        'your_bid': str(previous_winning_bid.amount),
-                        'new_bid': str(bid_amount),
-                        'new_bidder': request.user.username,
-                        'is_winning': False,
-                        'minimum_next_bid': str(auction.current_price + auction.minimum_increment),
-                        'time_remaining': self._calculate_time_remaining(auction)
-                    }
-                )
-
-            # 3b. The same two, by push: the socket notices above reach only a
-            # screen open on this auction. A live auction has its audience
-            # watching already, and a push per bid there is noise.
-            if not auction.live_session_id:
-                try:
-                    from .notifications import notify_new_bid
-                    notify_new_bid(auction, bid, previous_winning_bid)
-                except Exception as e:
-                    logger.error(f"Failed to push new-bid notices for auction {auction.id}: {e}")
-
-            # 4. Notify all other bidders about the new bid
-            for bidder_id in previous_bidders:
-                if bidder_id != (previous_winning_bid.bidder.id if previous_winning_bid else None):
-                    send_websocket_notification(
-                        user_id=bidder_id,
-                        notification_type='auction_update',
-                        title='مزايدة جديدة على مزاد تتابعه',
-                        message=f'مزايدة جديدة {bid_amount} د.ع على {auction.item.title}',
-                        data={
-                            'auction_id': auction.id,
-                            'item_id': auction.item.id,
-                            'item_title': auction.item.title,
-                            'new_bid': str(bid_amount),
-                            'bidder': request.user.username,
-                            'minimum_next_bid': str(auction.current_price + auction.minimum_increment),
-                            'time_remaining': self._calculate_time_remaining(auction)
-                        }
-                    )
-
-            # 5. Broadcast to auction room (for anyone watching the auction page)
-            self._broadcast_auction_update(auction, bid, request.user)
-
-            # Return the created bid
             bid_serializer = BidSerializer(bid)
             return Response({
                 'success': True,
-                'message': f'قُبلت مزايدتك {bid_amount} د.ع وأنت الأعلى الآن',
+                'message': message,
                 'data': bid_serializer.data,
                 'auction': {
                     'id': auction.id,
                     'current_price': str(auction.current_price),
                     'minimum_next_bid': str(auction.current_price + auction.minimum_increment),
                     'total_bids': auction.bids.count(),
-                    'is_winning': True  # NEW: Confirm you're winning
+                    'is_winning': still_winning,
                 }
             }, status=status.HTTP_201_CREATED)
 
@@ -1728,6 +1615,72 @@ class AuctionViewSet(viewsets.ReadOnlyModelViewSet):
         except Exception:
             return server_error('تعذّرت المزايدة')
 
+
+    def _announce_bid(self, auction, placed):
+        """Everything one bid tells everyone: the bidder, the seller, whoever
+        it overtook (socket and push), the others who bid, and the room.
+        Called after the commit, once per bid — a bid answered by an
+        auto-bid ceiling is announced like any other."""
+        bid, previous_winning_bid, old_price = placed.bid, placed.previous, placed.old_price
+        bidder = bid.bidder
+        bid_amount = bid.amount
+        item = auction.item
+        minimum_next = str(auction.current_price + auction.minimum_increment)
+        remaining = self._calculate_time_remaining(auction)
+        common = {'auction_id': auction.id, 'item_id': item.id, 'item_title': item.title}
+
+        send_websocket_notification(
+            user_id=bidder.id,
+            notification_type='bid_confirmed',
+            title='أنت الأعلى مزايدة',
+            message=f'مزايدتك {iqd(bid_amount)} هي الأعلى على {item.title}',
+            data={**common, 'bid_id': bid.id, 'your_bid': str(bid_amount), 'is_winning': True,
+                  'minimum_next_bid': minimum_next, 'time_remaining': remaining})
+
+        send_websocket_notification(
+            user_id=item.owner_id,
+            notification_type='new_bid',
+            title='مزايدة جديدة على مزادك',
+            message=f'زايد {bidder.username} بمبلغ {iqd(bid_amount)} على {item.title}',
+            data={**common, 'bid_id': bid.id, 'bid_amount': str(bid_amount),
+                  'previous_price': str(old_price), 'bidder_username': bidder.username,
+                  'bidder_id': bidder.id, 'minimum_next_bid': minimum_next,
+                  'time_remaining': remaining})
+
+        if previous_winning_bid and previous_winning_bid.bidder_id != bidder.id:
+            send_websocket_notification(
+                user_id=previous_winning_bid.bidder_id,
+                notification_type='outbid',
+                title='تجاوزك مزايد آخر',
+                message=f'تجاوز مزايد آخر مزايدتك {iqd(previous_winning_bid.amount)} على {item.title}',
+                data={**common, 'your_bid': str(previous_winning_bid.amount),
+                      'new_bid': str(bid_amount), 'new_bidder': bidder.username,
+                      'is_winning': False, 'minimum_next_bid': minimum_next,
+                      'time_remaining': remaining})
+
+        # The same two, by push: the socket notices above reach only a screen
+        # open on this auction. A live auction has its audience watching
+        # already, and a push per bid there is noise.
+        if not auction.live_session_id:
+            try:
+                from .notifications import notify_new_bid
+                notify_new_bid(auction, bid, previous_winning_bid)
+            except Exception as e:
+                logger.error(f"Failed to push new-bid notices for auction {auction.id}: {e}")
+
+        skip = {bidder.id, previous_winning_bid.bidder_id if previous_winning_bid else None}
+        others = (Bid.objects.filter(auction=auction).exclude(bidder_id__in=[s for s in skip if s])
+                  .values_list('bidder_id', flat=True).distinct())
+        for bidder_id in others:
+            send_websocket_notification(
+                user_id=bidder_id,
+                notification_type='auction_update',
+                title='مزايدة جديدة على مزاد تتابعه',
+                message=f'مزايدة جديدة {iqd(bid_amount)} على {item.title}',
+                data={**common, 'new_bid': str(bid_amount), 'bidder': bidder.username,
+                      'minimum_next_bid': minimum_next, 'time_remaining': remaining})
+
+        self._broadcast_auction_update(auction, bid, bidder)
 
     def _calculate_time_remaining(self, auction):
         """Calculate time remaining in auction"""
@@ -1814,6 +1767,118 @@ class AuctionViewSet(viewsets.ReadOnlyModelViewSet):
 
         refund_losing_deposits(auction, winning_bid)
         return create_winner_reservation(auction, winning_bid)
+
+    @action(detail=True, methods=['post', 'delete'], url_path='remind-me')
+    def remind_me(self, request, pk=None):
+        """«ذكّرني»: a push when this upcoming auction opens for bidding.
+        DELETE takes it back."""
+        auction = self.get_object()
+        if request.method == 'DELETE':
+            AuctionReminder.objects.filter(auction=auction, user=request.user).delete()
+            return Response({'success': True, 'is_reminder_set': False, 'message': 'أُلغي التذكير'})
+        if auction.item.owner_id == request.user.id:
+            return Response({'success': False, 'message': 'هذا مزادك'}, status=status.HTTP_400_BAD_REQUEST)
+        if auction.status != 'upcoming' or auction.start_time <= timezone.now():
+            return Response({'success': False, 'message': 'المزاد بدأ فعلاً — زايد الآن'},
+                            status=status.HTTP_400_BAD_REQUEST)
+        AuctionReminder.objects.get_or_create(auction=auction, user=request.user)
+        return Response({'success': True, 'is_reminder_set': True,
+                         'message': 'سنذكّرك حين يبدأ المزاد'})
+
+    @action(detail=True, methods=['post', 'delete'], url_path='auto-bid')
+    def auto_bid(self, request, pk=None):
+        """The most this bidder will pay: the platform bids for them, one
+        step above whoever overtakes them, up to `max_amount`
+        (services.auto_bids). Setting it bids at once if they are not the
+        highest. DELETE switches it off; bids already made stand."""
+        auction = self.get_object()
+        if request.method == 'DELETE':
+            AutoBid.objects.filter(auction=auction, user=request.user).update(is_active=False)
+            return Response({'success': True, 'auto_bid': None, 'message': 'أُوقفت المزايدة التلقائية'})
+
+        if auction.item.owner_id == request.user.id:
+            return Response({'success': False, 'message': 'لا يمكنك المزايدة على منتجك'},
+                            status=status.HTTP_403_FORBIDDEN)
+        serializer = CreateBidSerializer(data={'amount': request.data.get('max_amount')})
+        if not serializer.is_valid():
+            return Response({'success': False, 'message': 'اكتب أعلى مبلغ تقبل دفعه'},
+                            status=status.HTTP_400_BAD_REQUEST)
+        max_amount = serializer.validated_data['amount']
+
+        try:
+            with transaction.atomic():
+                auction = AuctionListing.objects.select_for_update().select_related(
+                    'item', 'item__owner').get(pk=auction.pk)
+                if seller_refuses(auction.item.owner_id, request.user.id):
+                    return Response({'success': False, 'message': NOT_FOR_YOU},
+                                    status=status.HTTP_403_FORBIDDEN)
+                if (not auction.is_active() or not is_open(auction.item.owner)
+                        or auction.item.status == 'archived'):
+                    return Response({'success': False, 'message': 'المزاد غير نشط'},
+                                    status=status.HTTP_400_BAD_REQUEST)
+
+                minimum_bid = auction.current_price + auction.minimum_increment
+                if max_amount < minimum_bid:
+                    return Response({
+                        'success': False,
+                        'message': f'الحد الأعلى يجب أن يكون {iqd(minimum_bid)} أو أكثر'
+                    }, status=status.HTTP_400_BAD_REQUEST)
+                ceiling = bid_ceiling(auction, minimum_bid)
+                if max_amount > ceiling:
+                    return Response({
+                        'success': False,
+                        'message': f'الحد كبير جداً — أعلى ما يمكن الآن {iqd(ceiling)}'
+                    }, status=status.HTTP_400_BAD_REQUEST)
+
+                # The deposit is taken on the first bid the platform makes for
+                # them; say so now rather than switch the ceiling off later.
+                paid = Bid.objects.filter(auction=auction, bidder=request.user, deposit_paid=True).exists()
+                if (not paid and auction.bid_deposit > 0
+                        and get_or_create_wallet(request.user).available_balance < auction.bid_deposit):
+                    return Response({
+                        'success': False,
+                        'message': f'رصيدك لا يكفي لعربون المزايدة ({iqd(auction.bid_deposit)})'
+                    }, status=status.HTTP_400_BAD_REQUEST)
+
+                row, created = AutoBid.objects.get_or_create(
+                    auction=auction, user=request.user, defaults={'max_amount': max_amount})
+                if not created:
+                    row.max_amount = max_amount
+                    row.is_active = True
+                    row.save(update_fields=['max_amount', 'is_active', 'updated_at'])
+
+                placed, exhausted = run_auto_bids(auction)
+                row.refresh_from_db()
+
+            for p in placed:
+                self._announce_bid(auction, p)
+            # Their own ceiling beaten at once is said in the reply, not by push.
+            notify_auto_bids_exhausted(auction, [r for r in exhausted if r.user_id != request.user.id])
+
+            leader = (Bid.objects.filter(auction=auction, is_winning=True)
+                      .values_list('bidder_id', flat=True).first())
+            winning = leader == request.user.id
+            if winning:
+                message = (f'فعّلنا المزايدة التلقائية حتى {iqd(max_amount)}. '
+                           f'أنت الأعلى الآن بـ {iqd(auction.current_price)}')
+            else:
+                message = (f'مزايد آخر وضع حداً أعلى من {iqd(max_amount)}. '
+                           f'الأعلى الآن {iqd(auction.current_price)}')
+            return Response({
+                'success': True,
+                'message': message,
+                'auto_bid': {'max_amount': str(row.max_amount), 'is_active': row.is_active},
+                'auction': {
+                    'id': auction.id,
+                    'current_price': str(auction.current_price),
+                    'minimum_next_bid': str(auction.current_price + auction.minimum_increment),
+                    'total_bids': auction.bids.count(),
+                    'is_winning': winning,
+                },
+            })
+        except Exception:
+            logger.exception('auto-bid failed for auction %s', pk)
+            return server_error('تعذّر ضبط المزايدة التلقائية')
 
     @swagger_auto_schema(
         operation_description="Get all bids for an auction",
@@ -1932,7 +1997,7 @@ class AuctionViewSet(viewsets.ReadOnlyModelViewSet):
 
         if is_winning:
             response_data['status'] = 'winning'
-            response_data['message'] = f'أنت الأعلى بمزايدة {user_bid.amount} د.ع'
+            response_data['message'] = f'أنت الأعلى بمزايدة {iqd(user_bid.amount)}'
             response_data['lead_amount'] = str(
                 user_bid.amount - auction.current_price) if user_bid.amount > auction.current_price else '0'
         else:
@@ -1944,9 +2009,9 @@ class AuctionViewSet(viewsets.ReadOnlyModelViewSet):
                 response_data['winning_bidder'] = winning_bid.bidder.username
                 response_data['winning_bid_amount'] = str(winning_bid.amount)
                 response_data[
-                    'message'] = f'لست الأعلى. أعلى مزايدة {winning_bid.amount} د.ع، وينقصك {amount_behind} د.ع'
+                    'message'] = f'لست الأعلى. أعلى مزايدة {iqd(winning_bid.amount)}، وينقصك {iqd(amount_behind)}'
             else:
-                response_data['message'] = f'لست الأعلى. السعر الحالي {auction.current_price} د.ع'
+                response_data['message'] = f'لست الأعلى. السعر الحالي {iqd(auction.current_price)}'
 
         return Response(response_data, status=status.HTTP_200_OK)
 
@@ -1988,6 +2053,9 @@ class AuctionViewSet(viewsets.ReadOnlyModelViewSet):
                 # Update item status back to draft
                 auction.item.status = 'draft'
                 auction.item.save()
+
+            from .auction_utils import broadcast_auction_room
+            broadcast_auction_room(auction.id, 'auction_cancelled', {'status': 'cancelled'})
 
             # Notify all bidders about cancellation
             bidders = auction.bids.values_list('bidder_id', flat=True).distinct()
@@ -2066,7 +2134,7 @@ class AuctionViewSet(viewsets.ReadOnlyModelViewSet):
                     user_id=auction.winner.id,
                     notification_type='auction_won',
                     title='مبروك! فزت بالمزاد',
-                    message=f'فزت بمزاد {auction.item.title} بمبلغ {auction.current_price} د.ع',
+                    message=f'فزت بمزاد {auction.item.title} بمبلغ {iqd(auction.current_price)}',
                     data={
                         'auction_id': auction.id,
                         'item_id': auction.item.id,
@@ -7322,6 +7390,17 @@ class ChatViewSet(viewsets.ModelViewSet):
         ).select_related('item', 'buyer', 'seller', 'store')
         if self.action == 'list':
             queryset = user_related(item_related(queryset, 'item'), 'buyer', 'seller')
+            # Every row's unread count and latest message in the same query,
+            # not two more queries per chat (ChatSerializer reads these).
+            mine_or_system = Q(messages__sender__isnull=True) | ~Q(messages__sender=user)
+            latest = (Message.objects.filter(chat=OuterRef('pk'))
+                      .exclude(sender=user, is_deleted_by_sender=True)
+                      .order_by('-created_at', '-id').values('id')[:1])
+            queryset = queryset.annotate(
+                unread_count_for_viewer=Count(
+                    'messages', filter=Q(messages__is_read=False) & mine_or_system, distinct=True),
+                latest_message_id=Subquery(latest),
+            )
 
         # Only `list` splits by archived/non-archived (the inbox vs. "الأرشيف"
         # screens). Every detail action — retrieve, send_message, messages,
@@ -7408,8 +7487,9 @@ class ChatViewSet(viewsets.ModelViewSet):
                 chat.is_archived_by_seller = False
                 chat.save(update_fields=['is_archived_by_seller'])
 
-            # Send initial message if provided and chat is new
-            if created and initial_message and not blocked_between(chat.buyer_id, chat.seller_id):
+            # The first line the buyer typed is sent whether or not they had
+            # talked about this item before (it used to vanish if they had).
+            if initial_message.strip() and not blocked_between(chat.buyer_id, chat.seller_id):
                 message = Message.objects.create(
                     chat=chat,
                     sender=request.user,
@@ -7477,7 +7557,7 @@ class ChatViewSet(viewsets.ModelViewSet):
                 chat.is_archived_by_seller = False
                 chat.save(update_fields=['is_archived_by_seller'])
 
-            if created and initial_message and not blocked_between(chat.buyer_id, chat.seller_id):
+            if initial_message.strip() and not blocked_between(chat.buyer_id, chat.seller_id):
                 message = Message.objects.create(
                     chat=chat,
                     sender=request.user,
@@ -7600,12 +7680,15 @@ class ChatViewSet(viewsets.ModelViewSet):
 
         try:
             attachment = serializer.validated_data.get('attachment')
+            reply_to_id = serializer.validated_data.get('reply_to')
+            reply_to = chat.messages.filter(id=reply_to_id).first() if reply_to_id else None
             message = Message.objects.create(
                 chat=chat,
                 sender=request.user,
                 message_type='image' if attachment else 'user',
                 content=serializer.validated_data.get('content', ''),
-                attachment=attachment
+                attachment=attachment,
+                reply_to=reply_to,
             )
 
             # Send notification to other user (best-effort; never fail the send)
@@ -7626,7 +7709,7 @@ class ChatViewSet(viewsets.ModelViewSet):
             # حالياً (الإشعارات هناك تعتمد على FCM حصراً)، فبدونه لا يصل أي
             # إشعار لرسائل الصور إطلاقاً.
             try:
-                notify_new_message(message)
+                _push_unless_reading(message)
             except Exception as e:
                 logger.error(f"Failed to send push notification for image message: {e}")
 
@@ -7678,6 +7761,9 @@ class ChatViewSet(viewsets.ModelViewSet):
                 'success': False,
                 'message': 'لا يمكن إرسال عرض سعر إلا في محادثة عن منتج محدد'
             }, status=status.HTTP_400_BAD_REQUEST)
+        if chat.item.status != 'active':
+            return Response({'success': False, 'message': 'هذا المنتج لم يعد معروضاً للبيع'},
+                            status=status.HTTP_400_BAD_REQUEST)
 
         serializer = MessageOfferSerializer(data=request.data)
         if not serializer.is_valid():
@@ -7705,7 +7791,7 @@ class ChatViewSet(viewsets.ModelViewSet):
             }, status=status.HTTP_400_BAD_REQUEST)
 
         try:
-            content = f"عرض سعر: {offer_amount} د.ع لعدد {quantity}"
+            content = f"عرض سعر: {iqd(offer_amount)} لعدد {quantity}"
             if chat.item.options:
                 # The seller answers for what they can see.
                 content += ' — ' + ' / '.join(str(x) for x in (variant.attributes or {}).values())
@@ -7737,15 +7823,15 @@ class ChatViewSet(viewsets.ModelViewSet):
                     user_id=chat.seller_id,
                     notification_type='offer_received',
                     title='عرض سعر جديد',
-                    message=f'{request.user.username} عرض {offer_amount} على "{chat.item.title}".',
+                    message=f'{request.user.username} عرض {iqd(offer_amount)} على "{chat.item.title}".',
                     data={'chat_id': chat.id, 'message_id': message.id}
                 )
             except Exception as e:
                 logger.error(f"Failed to send offer notification: {e}", exc_info=True)
 
-            # الإشعار الفعلي (FCM + بريد) — انظر التعليق في send_message أعلاه
+            # الإشعار الفعلي (FCM) — انظر التعليق في send_message أعلاه
             try:
-                notify_new_message(message)
+                _push_unless_reading(message)
             except Exception as e:
                 logger.error(f"Failed to send push notification for offer message: {e}")
 
@@ -7792,9 +7878,9 @@ class ChatViewSet(viewsets.ModelViewSet):
         """
         chat = self.get_object()
 
-        qs = chat.messages.all()
+        qs = chat.messages.select_related('sender', 'reply_to__sender', 'redeemed_in_reservation')
         if request.user == chat.buyer:
-            qs = qs.filter(is_deleted_by_receiver=False)
+            qs = qs.exclude(sender=chat.seller, is_deleted_by_receiver=True)
         elif request.user == chat.seller:
             qs = qs.exclude(sender=chat.buyer, is_deleted_by_receiver=True)
         # A message the viewer sent and then deleted (destroy() sets
@@ -7978,9 +8064,16 @@ class MessageViewSet(viewsets.ModelViewSet):
             if not content or len(content) > MessageCreateSerializer.MAX_LENGTH:
                 return Response({'success': False, 'message': 'نص الرسالة فارغ أو طويل جداً'},
                                 status=status.HTTP_400_BAD_REQUEST)
+            if message.is_deleted_for_everyone:
+                return Response({'success': False, 'message': 'حُذفت هذه الرسالة'},
+                                status=status.HTTP_400_BAD_REQUEST)
             message.content = content
             message.edited_at = timezone.now()
             message.save(update_fields=['content', 'edited_at'])
+            from .consumers import broadcast_chat_event
+            broadcast_chat_event(message.chat_id, {
+                'type': 'message_edited', 'message_id': message.id,
+                'content': message.content, 'edited_at': message.edited_at.isoformat()})
 
         return Response({
             'success': True,
@@ -8003,6 +8096,9 @@ class MessageViewSet(viewsets.ModelViewSet):
                 'message': 'الحذف لمرسل الرسالة فقط'
             }, status=status.HTTP_403_FORBIDDEN)
 
+        if request.query_params.get('for') == 'everyone':
+            return self._delete_for_everyone(message)
+
         message.is_deleted_by_sender = True
         message.save(update_fields=['is_deleted_by_sender'])
 
@@ -8010,6 +8106,34 @@ class MessageViewSet(viewsets.ModelViewSet):
             'success': True,
             'message': 'حُذفت الرسالة'
         })
+
+    def _delete_for_everyone(self, message):
+        """«حذف للجميع»: the text and the picture are gone for both sides, the
+        place in the thread reads «حُذفت هذه الرسالة». Only a plain message or
+        a picture, and only for a while — after that the other side may have
+        acted on it. An offer is answered or left to expire, not unsaid."""
+        if message.message_type not in ('user', 'image'):
+            return Response({'success': False, 'message': 'لا يمكن حذف هذه الرسالة للجميع'},
+                            status=status.HTTP_400_BAD_REQUEST)
+        window = timedelta(minutes=settings.CHAT_DELETE_FOR_EVERYONE_MINUTES)
+        if message.created_at < timezone.now() - window:
+            return Response({
+                'success': False,
+                'message': f'الحذف للجميع خلال {settings.CHAT_DELETE_FOR_EVERYONE_MINUTES} دقيقة من الإرسال فقط'
+            }, status=status.HTTP_400_BAD_REQUEST)
+
+        attachment = message.attachment
+        message.is_deleted_for_everyone = True
+        message.content = ''
+        message.attachment = None
+        message.save(update_fields=['is_deleted_for_everyone', 'content', 'attachment'])
+        if attachment:
+            name, storage = attachment.name, attachment.storage
+            transaction.on_commit(lambda: storage.delete(name))
+
+        from .consumers import broadcast_chat_event
+        broadcast_chat_event(message.chat_id, {'type': 'message_deleted', 'message_id': message.id})
+        return Response({'success': True, 'message': 'حُذفت الرسالة للجميع'})
 
     @swagger_auto_schema(
         operation_description="Accept a price offer (seller only)",
@@ -8019,27 +8143,11 @@ class MessageViewSet(viewsets.ModelViewSet):
     def accept_offer(self, request, pk=None):
         """Seller accepts a price offer"""
         message = self.get_object()
-
-        # Only seller can accept
-        if message.chat.seller != request.user:
-            return Response({
-                'success': False,
-                'message': 'قبول العرض للبائع فقط'
-            }, status=status.HTTP_403_FORBIDDEN)
-
-        # Must be an offer
-        if message.message_type not in ['offer', 'counter_offer']:
-            return Response({
-                'success': False,
-                'message': 'هذه ليست رسالة عرض'
-            }, status=status.HTTP_400_BAD_REQUEST)
-
-        # Must be pending
-        if message.offer_status != 'pending':
-            return Response({
-                'success': False,
-                'message': 'حُسم هذا العرض مسبقاً'
-            }, status=status.HTTP_400_BAD_REQUEST)
+        refusal = _offer_answer_refusal(message, request.user, accepting=True)
+        if refusal:
+            return refusal
+        answered_by_buyer = message.message_type == 'counter_offer'
+        maker = message.chat.seller if answered_by_buyer else message.chat.buyer
 
         try:
             with transaction.atomic():
@@ -8052,24 +8160,27 @@ class MessageViewSet(viewsets.ModelViewSet):
                     chat=message.chat,
                     sender=None,
                     message_type='system',
-                    content=f"قَبِل {request.user.username} العرض {message.offer_amount} د.ع"
+                    content=f"قَبِل {request.user.username} العرض {iqd(message.offer_amount)}"
                 )
 
             try:
-                from .consumers import broadcast_chat_message
+                from .consumers import broadcast_chat_message, broadcast_offer_update
+                broadcast_offer_update(message)
                 broadcast_chat_message(system_message)
             except Exception as e:
                 logger.error(f"Error broadcasting offer-accepted message: {str(e)}")
 
-            # Notify buyer
+            # Notify whoever made the offer
+            item_title = bidi_isolate(message.chat.item.title) if message.chat.item else ''
             offer_accepted_title = 'تم قبول عرضك'
             offer_accepted_body = (
-                f'وافق البائع على عرضك بقيمة {message.offer_amount} '
-                f'لمنتج "{bidi_isolate(message.chat.item.title) if message.chat.item else ""}".'
+                f'وافق {"المشتري" if answered_by_buyer else "البائع"} على عرضك بقيمة '
+                f'{iqd(message.offer_amount)} لمنتج "{item_title}". '
+                f'السعر محجوز لك {settings.OFFER_VALID_HOURS} ساعة.'
             )
             try:
                 send_websocket_notification(
-                    user_id=message.chat.buyer_id,
+                    user_id=maker.id,
                     notification_type='offer_accepted',
                     title=offer_accepted_title,
                     message=offer_accepted_body,
@@ -8083,7 +8194,7 @@ class MessageViewSet(viewsets.ModelViewSet):
             # مباشرة (تفترض مُرسلاً حقيقياً)، لذا نستدعي notify_push مباشرة.
             try:
                 notify_push(
-                    message.chat.buyer, offer_accepted_title, offer_accepted_body,
+                    maker, offer_accepted_title, offer_accepted_body,
                     data={
                         'type': 'new_message',
                         'chat_id': str(message.chat_id),
@@ -8112,27 +8223,11 @@ class MessageViewSet(viewsets.ModelViewSet):
     def reject_offer(self, request, pk=None):
         """Seller rejects a price offer"""
         message = self.get_object()
-
-        # Only seller can reject
-        if message.chat.seller != request.user:
-            return Response({
-                'success': False,
-                'message': 'رفض العرض للبائع فقط'
-            }, status=status.HTTP_403_FORBIDDEN)
-
-        # Must be an offer
-        if message.message_type not in ['offer', 'counter_offer']:
-            return Response({
-                'success': False,
-                'message': 'هذه ليست رسالة عرض'
-            }, status=status.HTTP_400_BAD_REQUEST)
-
-        # Must be pending
-        if message.offer_status != 'pending':
-            return Response({
-                'success': False,
-                'message': 'حُسم هذا العرض مسبقاً'
-            }, status=status.HTTP_400_BAD_REQUEST)
+        refusal = _offer_answer_refusal(message, request.user, accepting=False)
+        if refusal:
+            return refusal
+        answered_by_buyer = message.message_type == 'counter_offer'
+        maker = message.chat.seller if answered_by_buyer else message.chat.buyer
 
         try:
             message.offer_status = 'rejected'
@@ -8143,22 +8238,23 @@ class MessageViewSet(viewsets.ModelViewSet):
                 chat=message.chat,
                 sender=None,
                 message_type='system',
-                content=f"Offer of {message.offer_amount} was rejected"
+                content=f"رُفض العرض {iqd(message.offer_amount)}"
             )
 
             try:
-                from .consumers import broadcast_chat_message
+                from .consumers import broadcast_chat_message, broadcast_offer_update
+                broadcast_offer_update(message)
                 broadcast_chat_message(system_message)
             except Exception as e:
                 logger.error(f"Error broadcasting offer-rejected message: {str(e)}")
 
-            # الإشعار الفعلي (FCM + بريد) للمشتري — لم يكن هناك أي إشعار على
-            # الإطلاق عند رفض العرض (بعكس القبول أعلاه).
+            # الإشعار الفعلي (FCM) لصاحب العرض.
             try:
                 notify_push(
-                    message.chat.buyer,
+                    maker,
                     'تم رفض عرضك',
-                    f'رفض البائع عرضك بقيمة {message.offer_amount} '
+                    f'رفض {"المشتري" if answered_by_buyer else "البائع"} عرضك بقيمة '
+                    f'{iqd(message.offer_amount)} '
                     f'لمنتج "{bidi_isolate(message.chat.item.title) if message.chat.item else ""}".',
                     data={
                         'type': 'new_message',
@@ -8179,6 +8275,130 @@ class MessageViewSet(viewsets.ModelViewSet):
 
         except Exception:
             return server_error('تعذّر رفض العرض')
+
+
+    @action(detail=True, methods=['post'])
+    def counter_offer(self, request, pk=None):
+        """The seller answers a buyer's offer with a price of their own. The
+        buyer's offer is closed as «countered», and the counter-offer waits
+        for the buyer to accept or reject — accepted, it is used at checkout
+        exactly like an accepted offer."""
+        message = self.get_object()
+        chat = message.chat
+        if chat.seller_id != request.user.id:
+            return Response({'success': False, 'message': 'العرض المضاد للبائع فقط'},
+                            status=status.HTTP_403_FORBIDDEN)
+        if message.message_type != 'offer':
+            return Response({'success': False, 'message': 'يُردّ بعرض مضاد على عرض المشتري فقط'},
+                            status=status.HTTP_400_BAD_REQUEST)
+        refusal = _offer_answer_refusal(message, request.user, accepting=False)
+        if refusal:
+            return refusal
+        if blocked_between(chat.buyer_id, chat.seller_id):
+            return Response({'success': False, 'code': 'blocked', 'message': CANNOT_MESSAGE},
+                            status=status.HTTP_403_FORBIDDEN)
+
+        serializer = MessageOfferSerializer(data={
+            'offer_amount': request.data.get('offer_amount'),
+            'quantity': message.offer_quantity or 1,
+            'message': request.data.get('message', ''),
+        })
+        if not serializer.is_valid():
+            return Response({'success': False, 'message': _first_error_message(serializer.errors)},
+                            status=status.HTTP_400_BAD_REQUEST)
+        amount = serializer.validated_data['offer_amount']
+        if amount <= message.offer_amount:
+            return Response({'success': False,
+                             'message': f'العرض المضاد أعلى من عرض المشتري ({iqd(message.offer_amount)}) — '
+                                        f'أو اقبل عرضه'},
+                            status=status.HTTP_400_BAD_REQUEST)
+
+        with transaction.atomic():
+            message.offer_status = 'countered'
+            message.save(update_fields=['offer_status'])
+            content = f"عرض مضاد: {iqd(amount)} لعدد {message.offer_quantity or 1}"
+            note = serializer.validated_data.get('message', '')
+            if note:
+                content += f"\n{note}"
+            counter = Message.objects.create(
+                chat=chat, sender=request.user, message_type='counter_offer', content=content,
+                offer_amount=amount, offer_quantity=message.offer_quantity or 1,
+                offer_variant=message.offer_variant, offer_status='pending', reply_to=message)
+
+        try:
+            from .consumers import broadcast_chat_message, broadcast_offer_update
+            broadcast_offer_update(message)
+            broadcast_chat_message(counter)
+        except Exception as e:
+            logger.error(f"Error broadcasting counter-offer: {e}")
+        try:
+            _push_unless_reading(counter)
+        except Exception as e:
+            logger.error(f"Failed to push counter-offer: {e}")
+
+        return Response({
+            'success': True,
+            'message': 'أُرسل العرض المضاد',
+            'data': MessageSerializer(counter, context={'request': request}).data,
+        }, status=status.HTTP_201_CREATED)
+
+
+def _push_unless_reading(message):
+    """Push a chat message to the other side — unless they have this chat
+    open right now and see it arrive (the socket path did this already;
+    pictures and offers sent over REST pushed regardless)."""
+    from .consumers import is_user_present_in_chat
+    chat = message.chat
+    recipient_id = chat.seller_id if message.sender_id == chat.buyer_id else chat.buyer_id
+    if is_user_present_in_chat(chat.id, recipient_id):
+        return
+    notify_new_message(message)
+
+
+def _offer_answer_refusal(message, user, *, accepting):
+    """Why `user` may not answer this offer now, as a Response, or None.
+
+    An offer is answered by the side that did not make it: the seller
+    answers the buyer's offer, the buyer the seller's counter-offer. A
+    pending offer older than OFFER_VALID_HOURS is closed as expired, and
+    one is not accepted for an item no longer for sale or out of stock."""
+    chat = message.chat
+    if message.message_type not in ('offer', 'counter_offer'):
+        return Response({'success': False, 'message': 'هذه ليست رسالة عرض'},
+                        status=status.HTTP_400_BAD_REQUEST)
+    answerer_id = chat.buyer_id if message.message_type == 'counter_offer' else chat.seller_id
+    if user.id != answerer_id:
+        who = 'للمشتري' if message.message_type == 'counter_offer' else 'للبائع'
+        return Response({'success': False, 'message': f'الردّ على هذا العرض {who} فقط'},
+                        status=status.HTTP_403_FORBIDDEN)
+    if message.offer_status != 'pending':
+        return Response({'success': False, 'message': 'حُسم هذا العرض مسبقاً'},
+                        status=status.HTTP_400_BAD_REQUEST)
+
+    from .chat_utils import offer_has_expired
+    if offer_has_expired(message):
+        message.offer_status = 'expired'
+        message.save(update_fields=['offer_status'])
+        try:
+            from .consumers import broadcast_offer_update
+            broadcast_offer_update(message)
+        except Exception:
+            pass
+        return Response({
+            'success': False,
+            'message': f'انتهت مدة هذا العرض ({settings.OFFER_VALID_HOURS} ساعة) — يمكن إرسال عرض جديد'
+        }, status=status.HTTP_400_BAD_REQUEST)
+
+    if accepting and chat.item is not None:
+        item = chat.item
+        if item.status != 'active':
+            return Response({'success': False, 'message': 'هذا المنتج لم يعد معروضاً للبيع'},
+                            status=status.HTTP_400_BAD_REQUEST)
+        stock = message.offer_variant.quantity if message.offer_variant_id else item.quantity
+        if (message.offer_quantity or 1) > stock:
+            return Response({'success': False, 'message': f'المتوفر الآن {stock} فقط'},
+                            status=status.HTTP_400_BAD_REQUEST)
+    return None
 
 
 class UserStoreViewSet(viewsets.ModelViewSet):

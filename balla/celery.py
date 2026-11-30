@@ -12,6 +12,9 @@ app.config_from_object('django.conf:settings', namespace='CELERY')
 
 # Auto-discover tasks in all installed apps
 app.autodiscover_tasks()
+# core.monitoring is a package inside the core app, not an app of its own,
+# so the call above never looks in it.
+app.autodiscover_tasks(['core.monitoring'])
 
 # Explicitly load beat schedule from settings (ADD THESE TWO LINES)
 from django.conf import settings

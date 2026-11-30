@@ -25,6 +25,19 @@ from rest_framework.response import Response
 _PLATFORMS = ('android', 'ios')
 
 
+def _count_launch(platform, build):
+    """عدّاد تشغيلات لكل بنية، لصفحة المراقبة (core/monitoring/app_health).
+
+    كل إقلاع يسأل هذا السؤال، فهو أصدق مكان لمعرفة على أي نسخة الناس —
+    ومنه يُعرف متى صار رفع APP_MIN_BUILD_ANDROID آمناً. النسخ التي سبقت
+    إرسال الرقم تُعدّ `unknown`. والرقم يُقصّ ويُتحقّق منه: العدّاد اسمٌ في
+    القاعدة، ولا يجوز أن يكتب فيه زائرٌ ما يشاء.
+    """
+    from .monitoring.metrics import bump
+    build = build if build.isdigit() and len(build) <= 4 else 'unknown'
+    bump(f'app.launch.{platform}.{build}')
+
+
 @api_view(['GET'])
 # بلا مصادقة: يُسأل قبل تسجيل الدخول، ورمزٌ منتهٍ في نسخة قديمة يجب ألا
 # يُخفي عنها أنها قديمة.
@@ -34,6 +47,7 @@ def app_version(request):
     platform = request.query_params.get('platform', 'android')
     if platform not in _PLATFORMS:
         platform = 'android'
+    _count_launch(platform, request.query_params.get('build', ''))
     if platform == 'ios':
         min_build, store_url = settings.APP_MIN_BUILD_IOS, settings.APP_STORE_URL
     else:

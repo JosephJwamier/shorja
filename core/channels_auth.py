@@ -7,9 +7,9 @@ cookies. A mobile client holding just a JWT access token has no session, so
 without this middleware every WebSocket connect would see scope['user'] as
 AnonymousUser and get rejected by ChatConsumer/NotificationConsumer.
 
-The token is passed as a query string parameter (?token=<access_token>)
-since WebSocketChannel.connect() doesn't support custom headers uniformly
-across platforms.
+The token comes in the Authorization header (the app uses dart:io's
+WebSocket, which sends headers), or — for older app builds — as a query
+string parameter (?token=<access_token>).
 """
 import logging
 from urllib.parse import parse_qs
@@ -50,8 +50,19 @@ class JWTAuthMiddleware:
         self.app = app
 
     async def __call__(self, scope, receive, send):
-        query_string = scope.get('query_string', b'').decode()
-        token = parse_qs(query_string).get('token', [None])[0]
+        # The header first: a token in the address ends up in every access
+        # log on the way. The query string stays for app builds that still
+        # send it there.
+        token = None
+        for name, value in scope.get('headers', []):
+            if name == b'authorization':
+                kind, _, credential = value.decode('latin-1').partition(' ')
+                if kind.lower() == 'bearer' and credential:
+                    token = credential.strip()
+                break
+        if not token:
+            query_string = scope.get('query_string', b'').decode()
+            token = parse_qs(query_string).get('token', [None])[0]
 
         if token:
             scope['user'] = await _get_user_from_token(token)

@@ -1,0 +1,332 @@
+{% extends 'admin/base.html' %}
+{% load humanize %}
+
+{% block title %}المراقبة | {{ site_title }}{% endblock %}
+
+{% block extrahead %}
+  {{ block.super }}
+  {# الصفحة تُترك مفتوحة على شاشة: تحدّث نفسها كل دقيقة. #}
+  <meta http-equiv="refresh" content="60">
+  <style>
+    .mon-card { border-radius: var(--border-radius, 6px); }
+    .mon-dot { display:inline-block; width:10px; height:10px; border-radius:9999px; flex:none; }
+    .mon-ok   { background:#2E7D57; } .mon-warn { background:#C99A06; }
+    .mon-fail { background:#AC3A31; } .mon-off  { background:#9AA0A6; }
+    .mon-up   { color:#2E7D57; font-weight:600; } .mon-down { color:#AC3A31; font-weight:600; }
+    .mon-table { width:100%; font-size:.8125rem; border-collapse:collapse; }
+    .mon-table th { text-align:start; font-weight:600; padding:6px 8px; opacity:.7; }
+    .mon-table td { padding:6px 8px; border-top:1px solid rgba(127,127,127,.15); }
+    .mon-num { font-variant-numeric: tabular-nums; }
+  </style>
+{% endblock %}
+
+{% block branding %}
+  {% include "unfold/helpers/site_branding.html" %}
+{% endblock %}
+
+{% block content %}
+{% with card="mon-card border border-base-200 dark:border-base-700 bg-white dark:bg-base-800 p-5" sub="text-xs text-font-subtle-light dark:text-font-subtle-dark" %}
+<div class="flex flex-col gap-8">
+
+  {# ================================================================ header #}
+  <div class="flex items-center justify-between flex-wrap gap-2">
+    <div>
+      <h1 class="text-lg font-semibold flex items-center gap-2">
+        <span class="mon-dot mon-{{ overall }}"></span>
+        المراقبة
+        {% if overall == 'ok' %}— كل شيء يعمل{% elif overall == 'warn' %}— يحتاج انتباهاً{% else %}— يوجد عطل{% endif %}
+      </h1>
+      <p class="{{ sub }}">آخر تحديث {{ generated_at|date:"H:i:s" }} — تُحدَّث كل دقيقة. أرقام النمو كل 5 دقائق (<a class="text-primary-600" href="?refresh=1">حدّثها الآن</a>).</p>
+    </div>
+  </div>
+
+  {# ================================================================ 1. health #}
+  <section class="flex flex-col gap-3">
+    <h2 class="text-base font-semibold">١. صحة الخادم</h2>
+    <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+      {% for c in checks %}
+        <div class="{{ card }}">
+          <div class="flex items-center gap-2 mb-1">
+            <span class="mon-dot mon-{{ c.status }}"></span>
+            <span class="text-sm font-semibold">{{ c.title }}</span>
+          </div>
+          <div class="text-xl font-semibold mon-num">{{ c.value }}</div>
+          {% if c.detail %}<div class="{{ sub }} mt-1" style="word-break:break-word">{{ c.detail }}</div>{% endif %}
+        </div>
+      {% endfor %}
+    </div>
+  </section>
+
+  {# ================================================================ 2. operations #}
+  <section class="flex flex-col gap-3">
+    <h2 class="text-base font-semibold">٢. العمليات — ما تأخّر</h2>
+    <div class="{{ card }}">
+      <table class="mon-table">
+        <thead><tr><th>البند</th><th>ينتظر</th><th>متأخّر</th><th>أقدمها</th><th>الحدّ</th><th></th></tr></thead>
+        <tbody>
+        {% for r in ops.items %}
+          <tr>
+            <td><span class="mon-dot {% if r.overdue %}mon-warn{% else %}mon-ok{% endif %}"></span> {{ r.title }}</td>
+            <td class="mon-num">{{ r.waiting }}</td>
+            <td class="mon-num {% if r.overdue %}mon-down{% endif %}">{{ r.overdue }}</td>
+            <td class="mon-num">{% if r.waiting %}{{ r.oldest_hours }} ساعة{% else %}—{% endif %}</td>
+            <td class="mon-num">{{ r.sla_hours }} ساعة</td>
+            <td>{% if r.link and r.waiting %}<a class="text-primary-600" href="{{ r.link }}">فتح ←</a>{% endif %}</td>
+          </tr>
+        {% endfor %}
+          <tr>
+            <td><span class="mon-dot {% if ops.wallet_anomalies %}mon-fail{% else %}mon-ok{% endif %}"></span> محافظ بأرصدة غير طبيعية</td>
+            <td class="mon-num {% if ops.wallet_anomalies %}mon-down{% endif %}" colspan="4">{{ ops.wallet_anomalies }}</td>
+            <td>{% if ops.wallet_anomalies %}<a class="text-primary-600" href="{% url 'admin:core_wallet_changelist' %}?anomaly=negative">فتح ←</a>{% endif %}</td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+  </section>
+
+  {# ================================================================ 3. app health #}
+  <section class="flex flex-col gap-3">
+    <h2 class="text-base font-semibold">٣. صحة التطبيق</h2>
+    <div class="grid grid-cols-2 lg:grid-cols-4 gap-3">
+      <div class="{{ card }}">
+        <div class="{{ sub }} mb-1">طلبات الواجهة (ساعة)</div>
+        <div class="text-2xl font-semibold mon-num">{{ app.api.total|intcomma }}</div>
+        <div class="{{ sub }} mt-1">متوسط {{ app.api.avg_ms }} ms</div>
+      </div>
+      <div class="{{ card }}">
+        <div class="{{ sub }} mb-1">أخطاء 5xx (ساعة)</div>
+        <div class="text-2xl font-semibold mon-num {% if app.api.error_rate >= 1 %}mon-down{% endif %}">{{ app.api.error_rate }}%</div>
+        <div class="{{ sub }} mt-1">{{ app.api.errors }} خطأ
+          {% if app.sentry_url %}· <a class="text-primary-600" href="{{ app.sentry_url }}" target="_blank" rel="noopener">Sentry ←</a>{% elif not app.sentry_configured %}· Sentry غير مضبوط{% endif %}
+        </div>
+      </div>
+      <div class="{{ card }}">
+        <div class="{{ sub }} mb-1">الإشعارات اليوم</div>
+        <div class="text-2xl font-semibold mon-num">{{ app.push.today.sent|intcomma }}</div>
+        <div class="{{ sub }} mt-1">فشل {{ app.push.today.failed }} ({{ app.push.today.failure_rate }}%) · رموز ميتة {{ app.push.today.unregistered }}</div>
+      </div>
+      <div class="{{ card }}">
+        <div class="{{ sub }} mb-1">البث: نزلوا إلى HLS (7 أيام)</div>
+        <div class="text-2xl font-semibold mon-num {% if app.live.week.hls_share >= 30 %}mon-down{% endif %}">{{ app.live.week.hls_share }}%</div>
+        <div class="{{ sub }} mt-1">{{ app.live.week.hls_viewers }} من {{ app.live.week.webrtc_plays }} · انقطاع بائع {{ app.live.week.publisher_drops }} · بث مهجور {{ app.live.week.sessions_abandoned }}</div>
+      </div>
+    </div>
+
+    {% if live %}
+    <div class="{{ sub }}">خادم البث الآن: {{ live.streams }} بث · {{ live.viewers }} مشاهد · يُرسل {{ live.send_mbps }} Mbit/s</div>
+    {% endif %}
+
+    <div class="grid grid-cols-1 lg:grid-cols-2 gap-3">
+      <div class="{{ card }}">
+        <h3 class="text-sm font-semibold mb-2">أبطأ مسارات الواجهة (آخر ساعة)</h3>
+        {% if not app.api.available %}
+          <div class="{{ sub }}">القياس يحتاج Redis.</div>
+        {% else %}
+        <table class="mon-table">
+          <thead><tr><th>المسار</th><th>متوسط</th><th>طلبات</th><th>أخطاء</th></tr></thead>
+          <tbody>
+          {% for r in app.api.routes|slice:":12" %}
+            <tr>
+              <td dir="ltr" style="text-align:left;font-family:ui-monospace,monospace;font-size:.75rem">{{ r.route }}</td>
+              <td class="mon-num {% if r.avg_ms >= 1000 %}mon-down{% endif %}">{{ r.avg_ms }} ms</td>
+              <td class="mon-num">{{ r.count }}</td>
+              <td class="mon-num {% if r.errors %}mon-down{% endif %}">{{ r.errors }}</td>
+            </tr>
+          {% empty %}
+            <tr><td colspan="4" class="{{ sub }}">لا طلبات بعد.</td></tr>
+          {% endfor %}
+          </tbody>
+        </table>
+        {% endif %}
+      </div>
+
+      <div class="{{ card }}">
+        <h3 class="text-sm font-semibold mb-2">نسخ التطبيق (تشغيلات آخر 7 أيام)</h3>
+        <table class="mon-table">
+          <thead><tr><th>المنصة</th><th>البنية</th><th>تشغيلات</th><th>النسبة</th></tr></thead>
+          <tbody>
+          {% for r in app.builds.rows %}
+            <tr>
+              <td>{% if r.platform == 'ios' %}آيفون{% else %}أندرويد{% endif %}</td>
+              <td class="mon-num">+{{ r.build }}
+                {% if r.platform == 'android' and r.build|add:0 < app.builds.min_build_android %}<span class="mon-down">(محجوبة)</span>{% endif %}
+              </td>
+              <td class="mon-num">{{ r.launches|intcomma }}</td>
+              <td class="mon-num">{{ r.share }}%</td>
+            </tr>
+          {% empty %}
+            <tr><td colspan="4" class="{{ sub }}">لا بيانات بعد — تظهر من النسخة التي ترسل رقم بنيتها.</td></tr>
+          {% endfor %}
+          </tbody>
+        </table>
+        <div class="{{ sub }} mt-2">الحدّ الأدنى الحالي: أندرويد +{{ app.builds.min_build_android }} · آيفون +{{ app.builds.min_build_ios }}</div>
+      </div>
+    </div>
+  </section>
+
+  {# ================================================================ 4. growth #}
+  <section class="flex flex-col gap-3">
+    <h2 class="text-base font-semibold">٤. النمو والأعمال</h2>
+
+    <div class="grid grid-cols-2 lg:grid-cols-4 gap-3">
+      <div class="{{ card }}">
+        <div class="{{ sub }} mb-1">نشطون اليوم</div>
+        <div class="text-2xl font-semibold mon-num">{{ growth.active.dau|intcomma }}</div>
+      </div>
+      <div class="{{ card }}">
+        <div class="{{ sub }} mb-1">نشطون (7 أيام)</div>
+        <div class="text-2xl font-semibold mon-num">{{ growth.active.wau|intcomma }}</div>
+      </div>
+      <div class="{{ card }}">
+        <div class="{{ sub }} mb-1">نشطون (30 يوماً)</div>
+        <div class="text-2xl font-semibold mon-num">{{ growth.active.mau|intcomma }}</div>
+      </div>
+      <div class="{{ card }}">
+        <div class="{{ sub }} mb-1">الالتصاق (يومي ÷ شهري)</div>
+        <div class="text-2xl font-semibold mon-num">{{ growth.active.stickiness }}%</div>
+        <div class="{{ sub }} mt-1">{% if growth.active.tracking_since %}يُقاس منذ {{ growth.active.tracking_since|date:"Y-m-d" }}{% else %}يبدأ القياس مع أول استعمال{% endif %}</div>
+      </div>
+    </div>
+
+    <div class="grid grid-cols-1 lg:grid-cols-2 gap-3">
+      <div class="{{ card }}">
+        <h3 class="text-sm font-semibold mb-2">المبيعات مقارنةً بالفترة السابقة</h3>
+        <table class="mon-table">
+          <thead><tr><th></th><th>المبيعات</th><th>الطلبات</th><th>المشترون</th><th>متوسط الطلب</th></tr></thead>
+          <tbody>
+          {% for r in growth.sales %}
+            <tr>
+              <td class="font-semibold">{{ r.title }}</td>
+              <td class="mon-num">{{ r.gmv|floatformat:0|intcomma }}
+                {% if r.gmv_change is not None %}<span class="{% if r.gmv_change >= 0 %}mon-up{% else %}mon-down{% endif %}">{% if r.gmv_change >= 0 %}▲{% else %}▼{% endif %}{{ r.gmv_change }}%</span>{% endif %}
+              </td>
+              <td class="mon-num">{{ r.orders }}
+                {% if r.orders_change is not None %}<span class="{% if r.orders_change >= 0 %}mon-up{% else %}mon-down{% endif %}">{% if r.orders_change >= 0 %}▲{% else %}▼{% endif %}{{ r.orders_change }}%</span>{% endif %}
+              </td>
+              <td class="mon-num">{{ r.buyers }}</td>
+              <td class="mon-num">{{ r.aov|intcomma }}</td>
+            </tr>
+          {% endfor %}
+          </tbody>
+        </table>
+      </div>
+
+      <div class="{{ card }}">
+        <h3 class="text-sm font-semibold mb-2">النشطون يومياً (30 يوماً)</h3>
+        <canvas id="dau-chart" height="110"></canvas>
+      </div>
+    </div>
+
+    <div class="grid grid-cols-1 lg:grid-cols-2 gap-3">
+      <div class="{{ card }}">
+        <h3 class="text-sm font-semibold mb-2">مسار التحويل (من سجّل في آخر {{ growth.funnel.days }} يوماً)</h3>
+        <div class="flex flex-col gap-3">
+          {% for s in growth.funnel.steps %}
+            <div class="text-xs">
+              <div class="flex justify-between mb-1">
+                <span class="font-semibold">{{ s.title }}</span>
+                <span class="mon-num">{{ s.count|intcomma }} · {{ s.of_registered }}%{% if s.of_previous is not None %} <span class="{{ sub }}">(من السابقة {{ s.of_previous }}%)</span>{% endif %}</span>
+              </div>
+              <div class="h-2 rounded-full bg-base-100 dark:bg-base-700 overflow-hidden">
+                <div class="h-full rounded-full" style="width:{{ s.of_registered }}%;background:var(--color-primary-600);"></div>
+              </div>
+            </div>
+          {% endfor %}
+        </div>
+      </div>
+
+      <div class="{{ card }}">
+        <h3 class="text-sm font-semibold mb-2">الاحتفاظ: من سجّل في أسبوع، كم عاد بعده</h3>
+        <table class="mon-table">
+          <thead><tr><th>أسبوع التسجيل</th><th>العدد</th>{% for o in growth.retention.offsets %}<th>بعد {{ o }} أسبوع</th>{% endfor %}</tr></thead>
+          <tbody>
+          {% for row in growth.retention.cohorts %}
+            <tr>
+              <td class="mon-num">{{ row.week }}</td>
+              <td class="mon-num">{{ row.size }}</td>
+              {% for cell in row.cells %}
+                <td class="mon-num">{% if cell is None %}<span class="{{ sub }}">—</span>{% elif cell >= 20 %}<span class="mon-up">{{ cell }}%</span>{% else %}{{ cell }}%{% endif %}</td>
+              {% endfor %}
+            </tr>
+          {% endfor %}
+          </tbody>
+        </table>
+        <div class="{{ sub }} mt-2">«—» أسبوعٌ لم ينتهِ بعد، أو قبل بدء قياس النشاط.</div>
+      </div>
+    </div>
+
+    <div class="grid grid-cols-1 lg:grid-cols-3 gap-3">
+      <div class="{{ card }}">
+        <h3 class="text-sm font-semibold mb-2">البث المباشر كقناة بيع (30 يوماً)</h3>
+        <div class="grid grid-cols-2 gap-2 text-sm">
+          <div><div class="{{ sub }}">بثوث</div><div class="font-semibold mon-num">{{ growth.live.sessions }}</div></div>
+          <div><div class="{{ sub }}">مشاهدات</div><div class="font-semibold mon-num">{{ growth.live.views|intcomma }}</div></div>
+          <div><div class="{{ sub }}">متوسط الذروة</div><div class="font-semibold mon-num">{{ growth.live.avg_peak }}</div></div>
+          <div><div class="{{ sub }}">حجوزات خلال البث</div><div class="font-semibold mon-num">{{ growth.live.reservations }}</div></div>
+          <div><div class="{{ sub }}">مبيعات مكتملة</div><div class="font-semibold mon-num">{{ growth.live.orders }} · {{ growth.live.gmv|floatformat:0|intcomma }}</div></div>
+          <div><div class="{{ sub }}">تحويل المشاهدة لبيع</div><div class="font-semibold mon-num">{{ growth.live.conversion }}%</div></div>
+        </div>
+        {% if growth.live.top_stores %}
+          <div class="{{ sub }} mt-3 mb-1">أكثر المتاجر بيعاً بالبث</div>
+          {% for s in growth.live.top_stores %}
+            <div class="flex justify-between text-xs"><span>{{ s.name }}</span><span class="mon-num">{{ s.gmv|floatformat:0|intcomma }} · {{ s.orders }}</span></div>
+          {% endfor %}
+        {% endif %}
+      </div>
+
+      <div class="{{ card }}">
+        <h3 class="text-sm font-semibold mb-2">الكتيّبات (30 يوماً)</h3>
+        <table class="mon-table">
+          <thead><tr><th>الكتيّب</th><th>فتح</th><th>تحميل</th><th>التحويل</th></tr></thead>
+          <tbody>
+          {% for c in growth.campaigns %}
+            <tr>
+              <td>{{ c.name }}</td>
+              <td class="mon-num">{{ c.scans }}</td>
+              <td class="mon-num">{{ c.clicks }}</td>
+              <td class="mon-num">{{ c.click_rate }}%</td>
+            </tr>
+          {% empty %}
+            <tr><td colspan="4" class="{{ sub }}">لا كتيّبات.</td></tr>
+          {% endfor %}
+          </tbody>
+        </table>
+      </div>
+
+      <div class="{{ card }}">
+        <h3 class="text-sm font-semibold mb-2">متاجر جديدة أسبوعياً</h3>
+        <canvas id="stores-chart" height="150"></canvas>
+      </div>
+    </div>
+  </section>
+
+</div>
+
+{{ growth.active.series|json_script:"dau-series" }}
+{{ growth.new_stores|json_script:"stores-series" }}
+<script>
+(function () {
+  if (typeof Chart === 'undefined') return;
+  var style = getComputedStyle(document.documentElement);
+  var primary = style.getPropertyValue('--color-primary-600').trim();
+  var grid = style.getPropertyValue('--color-base-200').trim();
+  var scales = { x: { grid: { display: false } }, y: { beginAtZero: true, grid: { color: grid } } };
+  var dau = JSON.parse(document.getElementById('dau-series').textContent);
+  var stores = JSON.parse(document.getElementById('stores-series').textContent);
+  new Chart(document.getElementById('dau-chart'), {
+    type: 'line',
+    data: { labels: dau.map(function (d) { return d.date.slice(5); }),
+            datasets: [{ data: dau.map(function (d) { return d.value; }), borderColor: primary,
+                         backgroundColor: primary, tension: .3, pointRadius: 0 }] },
+    options: { animation: false, plugins: { legend: { display: false } }, scales: scales },
+  });
+  new Chart(document.getElementById('stores-chart'), {
+    type: 'bar',
+    data: { labels: stores.map(function (d) { return d.week.slice(5); }),
+            datasets: [{ data: stores.map(function (d) { return d.value; }), backgroundColor: primary }] },
+    options: { animation: false, plugins: { legend: { display: false } }, scales: scales },
+  });
+})();
+</script>
+{% endwith %}
+{% endblock %}

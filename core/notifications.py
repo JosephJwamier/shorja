@@ -144,13 +144,17 @@ class NotificationService:
             return False
 
 
-def notify_push(user, title, body, data=None, actionable=False):
+def notify_push(user, title, body, data=None, actionable=False, save=True, group=None):
     """Save notification to DB and send FCM push to user's device.
 
     [actionable] يجعل الإشعار يحمل أزراراً على شاشة القفل — ويُرسَل
     بيانات فقط لأن أزراره يرسمها التطبيق لا أندرويد (انظر
     send_push_notification). يُرفع علم `actionable` في data ليعرف
     التطبيق أنه مطالَب ببناء إشعار بأزرار لا إشعار عاديّ.
+
+    [save] False لما مكانه شاشة أخرى: رسائل المحادثة تُقرأ في المحادثات،
+    وحفظ كل رسالة هنا كان يملأ شاشة الإشعارات ويعدّها مرتين.
+    [group] انظر send_push_notification.
     """
     from .models import Notification
     notification_type = (data or {}).get('type', 'general')
@@ -159,16 +163,17 @@ def notify_push(user, title, body, data=None, actionable=False):
     if actionable:
         payload['actionable'] = '1'
 
-    Notification.objects.create(
-        user=user,
-        notification_type=notification_type,
-        title=title,
-        body=body,
-        data=payload,
-    )
+    if save:
+        Notification.objects.create(
+            user=user,
+            notification_type=notification_type,
+            title=title,
+            body=body,
+            data=payload,
+        )
     if FIREBASE_AVAILABLE and user.fcm_token:
         send_push_notification(
-            user.fcm_token, title, body, payload, data_only=actionable)
+            user.fcm_token, title, body, payload, data_only=actionable, group=group)
 
 
 # Specific notification functions for different events
@@ -422,6 +427,49 @@ def notify_new_bid(auction, bid, previous_bid=None):
             previous_bid.bidder, f"تم تجاوز مزايدتك: {item_title}",
             f'تجاوز مزايد آخر مزايدتك على "{item_title}". الأعلى الآن {bid.amount:,.0f} د.ع — زايد من جديد.',
             data={'type': 'outbid', 'auction_id': str(auction.id)})
+
+
+def notify_auto_bids_exhausted(auction, rows):
+    """The price passed someone's auto-bid ceiling: they are told once, so
+    they can raise it or bid by hand. Each row is switched off when this is
+    sent, so a later bid cannot tell them again."""
+    from .money_text import iqd
+    item_title = bidi_isolate(auction.item.title)
+    seen = set()
+    for row in rows:
+        if row.user_id in seen:
+            continue
+        seen.add(row.user_id)
+        try:
+            notify_push(
+                row.user, f'تجاوز السعر حدّك: {item_title}',
+                f'وصل مزاد "{item_title}" إلى {iqd(auction.current_price)} وتوقفت مزايدتك '
+                f'التلقائية عند {iqd(row.max_amount)}. ارفع الحد أو زايد بنفسك.',
+                data={'type': 'auto_bid_exhausted', 'auction_id': str(auction.id)})
+        except Exception as e:
+            logger.error(f'Auto-bid notice failed for auction {auction.id}: {e}')
+
+
+def notify_auction_started(auction):
+    """«ذكّرني»: everyone who asked is told the auction opened, once."""
+    from django.utils import timezone
+    from .models import AuctionReminder
+    from .money_text import iqd
+    item_title = bidi_isolate(auction.item.title)
+    due = list(AuctionReminder.objects.filter(auction=auction, sent_at__isnull=True)
+               .select_related('user'))
+    if not due:
+        return 0
+    AuctionReminder.objects.filter(id__in=[r.id for r in due]).update(sent_at=timezone.now())
+    for reminder in due:
+        try:
+            notify_push(
+                reminder.user, f'بدأ المزاد: {item_title}',
+                f'المزايدة مفتوحة الآن على "{item_title}" — السعر الافتتاحي {iqd(auction.current_price)}.',
+                data={'type': 'auction_started', 'auction_id': str(auction.id)})
+        except Exception as e:
+            logger.error(f'Auction-started reminder failed for auction {auction.id}: {e}')
+    return len(due)
 
 
 def notify_auction_result(auction):
@@ -682,46 +730,36 @@ def notify_representative_assigned(representative):
 
 
 def notify_new_message(message):
-    """Notify user about new chat message"""
-    recipient = message.chat.seller if message.sender == message.chat.buyer else message.chat.buyer
+    """The other side of the chat is told, by push only: chat messages are
+    read in the chats screen, not the notifications list.
 
-    # A chat may be about an item, or a direct conversation with a store.
+    One notification per chat that updates itself — «3 رسائل جديدة من فلان»
+    and the latest line — instead of one per message piling up."""
+    from .chat_utils import preview_text
     chat = message.chat
+    recipient = chat.seller if message.sender_id == chat.buyer_id else chat.buyer
+
     about_raw = chat.item.title if chat.item else (chat.store.name if chat.store else 'متجرك')
     about = bidi_isolate(about_raw)
-    sender_name = bidi_isolate(message.sender.username)
+    sender_name = bidi_isolate(message.sender.username) if message.sender else 'شورجة'
+    text = preview_text(message)
 
-    subject = f"رسالة جديدة: {about}"
-    email_message = f"""
-    مرحباً {recipient.username}،
+    unread = chat.messages.filter(is_read=False, sender_id=message.sender_id).count()
+    title = f'{sender_name} · {about}'
+    body = text[:80] if unread <= 1 else f'{unread} رسائل جديدة — {text[:60]}'
 
-    لديك رسالة جديدة من {message.sender.username} بخصوص "{about}".
-
-    الرسالة: {message.content[:100]}{'...' if len(message.content) > 100 else ''}
-
-    عرض المحادثة: {settings.FRONTEND_URL}/chats/{message.chat.id}
-
-    فريق سوقي
-    """
-
-    # الدفع (FCM) أولاً: هذه الدالة تُستدعى من داخل ChatConsumer.receive أثناء
-    # جلسة محادثة حيّة، والبريد الإلكتروني (SMTP) قد يستغرق ثوانٍ — استدعاؤه
-    # قبل الدفع كان يؤخّر وصول الإشعار الفوري على الجوال بلا داعٍ، رغم أن لا
-    # أحد ينتظر البريد بنفس السرعة.
-    #
-    # الحقول الإضافية (content/message_type/created_at) تتيح لتطبيق الجوال
+    # الحقول الإضافية (content/msg_type/created_at) تتيح لتطبيق الجوال
     # (ChatsProvider.handleIncomingMessagePush) تحديث صف المحادثة في القائمة
-    # محلياً فوراً من حمولة FCM نفسها، بدل طلب REST كامل لإعادة تحميل القائمة
-    # بعد وصول كل إشعار — يحذف جولة شبكة كاملة من زمن الوصول المُدرَك.
-    notify_push(recipient, subject, f"رسالة جديدة من {sender_name}: {message.content[:80]}",
+    # محلياً فوراً من حمولة FCM نفسها، بدل طلب REST كامل لإعادة تحميل القائمة.
+    notify_push(recipient, title, body,
                 data={
                     'type': 'new_message',
-                    'chat_id': str(message.chat.id),
-                    'content': message.content[:300],
+                    'chat_id': str(chat.id),
+                    'content': text[:300],
                     'msg_type': message.message_type,
                     'created_at': message.created_at.isoformat(),
-                })
-    NotificationService.send_email(recipient.email, subject, email_message)
+                },
+                save=False, group=f'chat-{chat.id}')
 
 
 def notify_dispute_created(dispute):

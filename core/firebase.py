@@ -60,7 +60,7 @@ def fcm_data(data):
     return out
 
 
-def send_push_notification(fcm_token, title, body, data=None, data_only=False):
+def send_push_notification(fcm_token, title, body, data=None, data_only=False, group=None):
     """
     Send a push notification to a single device.
 
@@ -70,6 +70,9 @@ def send_push_notification(fcm_token, title, body, data=None, data_only=False):
         body (str): Notification body text
         data (dict): Optional key-value payload (values must be strings)
         data_only (bool): أرسل بلا كتلة notification.
+        group (str): إشعار واحد يتحدّث بدل تكدّس إشعارات: إشعار يحمل نفس
+            المجموعة يحلّ محلّ سابقه على أندرويد (tag)، ويُجمع معه على iOS
+            (thread-id). تستعمله المحادثة: إشعار واحد لكل محادثة.
 
             أزرار الإشعار يرسمها التطبيق لا الخادم. وما دامت الرسالة تحمل
             كتلة `notification` يرسم أندرويد الإشعار بنفسه حين يكون
@@ -91,6 +94,10 @@ def send_push_notification(fcm_token, title, body, data=None, data_only=False):
 
     app = get_firebase_app()
     if app is None:
+        # The key is missing or broken: every push fails here, silently.
+        # Counted, because that is exactly how push stayed dead in
+        # production for weeks before anyone noticed.
+        _count('push.failed')
         return False
 
     try:
@@ -114,6 +121,7 @@ def send_push_notification(fcm_token, title, body, data=None, data_only=False):
                 else messaging.AndroidNotification(
                     sound='default',
                     click_action='FLUTTER_NOTIFICATION_CLICK',
+                    tag=group,
                 )
             ),
             apns=messaging.APNSConfig(
@@ -121,22 +129,26 @@ def send_push_notification(fcm_token, title, body, data=None, data_only=False):
                     # content_available يوقظ تطبيق iOS لرسالة بيانات؛
                     # بدونه لا يصل شيء وهو في الخلفية.
                     aps=messaging.Aps(content_available=True) if data_only
-                    else messaging.Aps(sound='default')
+                    else messaging.Aps(sound='default', thread_id=group)
                 )
             ),
         )
 
         response = messaging.send(message)
         logger.info(f"FCM notification sent: {response}")
+        _count('push.sent')
         return True
 
     except messaging.UnregisteredError:
         logger.warning(f"FCM token unregistered, clearing token.")
         _clear_invalid_token(fcm_token)
+        # Not a failure of ours: the app was uninstalled.
+        _count('push.unregistered')
         return False
 
     except Exception as e:
         logger.error(f"FCM send error: {e}")
+        _count('push.failed')
         return False
 
 
@@ -158,6 +170,7 @@ def send_push_to_multiple(fcm_tokens, title, body, data=None):
 
     app = get_firebase_app()
     if app is None:
+        _count('push.failed', len(fcm_tokens))
         return 0
 
     try:
@@ -173,11 +186,25 @@ def send_push_to_multiple(fcm_tokens, title, body, data=None):
 
         response = messaging.send_each_for_multicast(message)
         logger.info(f"FCM multicast: {response.success_count} sent, {response.failure_count} failed")
+        _count('push.sent', response.success_count)
+        _count('push.failed', response.failure_count)
         return response.success_count
 
     except Exception as e:
         logger.error(f"FCM multicast error: {e}")
+        _count('push.failed', len(fcm_tokens))
         return 0
+
+
+def _count(key, n=1):
+    """Monitoring's daily push counters (core/monitoring). Never raises."""
+    if n <= 0:
+        return
+    try:
+        from .monitoring.metrics import bump
+        bump(key, n)
+    except Exception:
+        pass
 
 
 def _clear_invalid_token(fcm_token):

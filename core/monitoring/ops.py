@@ -1,0 +1,105 @@
+"""هل يتعطّل عمل أحد؟
+
+لا «كم ينتظر» فقط — هذا في الشارات الجانبية أصلاً — بل **ما تأخّر**: نزاعٌ
+عمره يومان يعني أن مال أحدٍ محجوز يومين، وسحبٌ معلّق يوماً يعني تاجراً
+ينتظر ماله. كل بند يذكر عدد المتأخّر، وعمر أقدمه، ورابطه في اللوحة.
+
+الحدود بالساعات قابلة للتغيير من الإعدادات (MONITOR_SLA_HOURS) بلا كود.
+"""
+from datetime import timedelta
+
+from django.apps import apps
+from django.conf import settings
+from django.urls import NoReverseMatch, reverse
+from django.utils import timezone
+
+DEFAULT_SLA_HOURS = {
+    'disputes': 48,
+    'withdrawals': 24,
+    'deposits': 24,
+    'installments': 72,
+    'reports': 48,
+    'deliveries_pickup': 48,
+    'deliveries_transit': 96,
+}
+
+# (المفتاح، العنوان، النموذج، المرشّح، حقل الوقت، اسم الرابط، استعلام الرابط)
+CHECKS = [
+    ('disputes', 'نزاعات بلا قرار', 'Dispute',
+     {'status__in': ('open', 'investigating')}, 'created_at',
+     'admin:core_dispute_changelist', ''),
+    ('withdrawals', 'طلبات سحب معلّقة', 'WithdrawalRequest',
+     {'status': 'pending'}, 'created_at',
+     'admin:core_withdrawalrequest_changelist', '?status__exact=pending'),
+    ('deposits', 'طلبات إيداع معلّقة', 'DepositRequest',
+     {'status': 'pending'}, 'created_at',
+     'admin:core_depositrequest_changelist', '?status__exact=pending'),
+    ('installments', 'طلبات تقسيط بلا اتصال', 'InstallmentPlan',
+     {'state': 'requested'}, 'created_at',
+     'admin:core_installmentplan_changelist', '?state__exact=requested'),
+    ('reports', 'بلاغات بلا مراجعة', 'Report',
+     {'status__in': ('pending', 'reviewing')}, 'created_at',
+     'admin:core_report_changelist', ''),
+    ('deliveries_pickup', 'توصيل لم يُستلم من البائع', 'DeliveryOrder',
+     {'status': 'assigned'}, 'assigned_at',
+     'admin:core_deliveryorder_changelist', '?status__exact=assigned'),
+    ('deliveries_transit', 'توصيل عالق في الطريق', 'DeliveryOrder',
+     {'status': 'picked_up'}, 'picked_up_at',
+     'admin:core_deliveryorder_changelist', '?status__exact=picked_up'),
+]
+
+
+def sla_hours(key):
+    overrides = getattr(settings, 'MONITOR_SLA_HOURS', {}) or {}
+    return overrides.get(key, DEFAULT_SLA_HOURS[key])
+
+
+def _link(name, query):
+    try:
+        return reverse(name) + query
+    except NoReverseMatch:
+        return ''
+
+
+def overdue_items(now=None):
+    """كل بند: {'key','title','waiting','overdue','oldest_hours','sla_hours','link'}."""
+    now = now or timezone.now()
+    rows = []
+    for key, title, model_name, filters, time_field, url_name, query in CHECKS:
+        model = apps.get_model('core', model_name)
+        hours = sla_hours(key)
+        waiting_qs = model.objects.filter(**filters)
+        try:
+            waiting = waiting_qs.count()
+            cutoff = now - timedelta(hours=hours)
+            overdue = waiting_qs.filter(**{f'{time_field}__lt': cutoff}).count()
+            oldest = waiting_qs.order_by(time_field).values_list(time_field, flat=True).first()
+        except Exception:
+            continue  # جدول لم يُرحَّل بعد: لا يُسقط الصفحة
+        rows.append({
+            'key': key,
+            'title': title,
+            'waiting': waiting,
+            'overdue': overdue,
+            'oldest_hours': round((now - oldest).total_seconds() / 3600) if oldest else 0,
+            'sla_hours': hours,
+            'link': _link(url_name, query),
+        })
+    return rows
+
+
+def wallet_anomalies():
+    from ..services.analytics import _wallet_anomaly_count
+    try:
+        return _wallet_anomaly_count()
+    except Exception:
+        return 0
+
+
+def ops_summary():
+    rows = overdue_items()
+    return {
+        'items': rows,
+        'overdue_total': sum(r['overdue'] for r in rows),
+        'wallet_anomalies': wallet_anomalies(),
+    }

@@ -174,6 +174,42 @@ docker compose -f deploy/docker-compose.yml exec web python manage.py shell
 
 ---
 
+## المراقبة والتنبيهات
+
+صفحة في لوحة الإدارة: **المراقبة ← صحة النظام والنمو** (`/<ADMIN_URL_PATH>monitoring/`).
+تراها حسابات المدير، ومن سواها يُعطى صلاحية «Can view عدّاد يومي» في مجموعته.
+فيها أربعة أقسام: صحة الخادم، والعمليات المتأخرة، وصحة التطبيق، والنمو.
+
+**التنبيهات** تصل على تيليجرام حين يُضبط `TELEGRAM_BOT_TOKEN` و`TELEGRAM_ALERT_CHAT_ID`
+في `.env`. تُرسَل عند التغيّر فقط (عطلٌ بدأ، عطلٌ انتهى)، مع تذكير كل
+`MONITOR_REMIND_HOURS` ما دام العطل قائماً، وتقرير الأمس كل صباح الساعة
+`MONITOR_DAILY_REPORT_HOUR`. جرّب الإرسال بعد الضبط:
+
+```bash
+docker compose -f deploy/docker-compose.yml exec web python manage.py shell -c   "from core.monitoring.tasks import build_daily_report; from core.monitoring.alerts import send_telegram; print(send_telegram(build_daily_report()))"
+```
+
+يطبع `True` إن وصلت الرسالة.
+
+### من يراقب المراقِب: cron على المضيف
+
+التنبيهات تُرسلها مهمة Celery. فإن توقّف العامل أو beat توقّفت التنبيهات معهما،
+وتوقّف معها كل ما هو دوريّ (إلغاء الحجوزات المنتهية، وإنهاء البثوث المهجورة،
+وتحرير الأموال)، ولا يرى أحدٌ خطأً. لهذا أمرٌ يعمل من cron المضيف، خارج Celery:
+
+```bash
+# بالمستخدم shorjeh (لا root). /app مسار المشروع داخل الحاوية فقط؛ على المضيف هو ~/balla.
+crontab -e
+# أضف:
+*/5 * * * * cd /home/shorjeh/balla && docker compose -f deploy/docker-compose.yml exec -T web python manage.py monitor_watchdog >> /home/shorjeh/watchdog.log 2>&1
+```
+
+### النسخ الاحتياطي يُعلن نجاحه
+
+`backup.sh` ينادي في آخره `manage.py monitor_mark backup.ok`، ومنه تعرف الصفحة
+متى نجح آخر مرة. إن مرّت 26 ساعة بلا نجاح صارت الخانة صفراء، و50 ساعة حمراء،
+ووصل تنبيه.
+
 ## البثّ على نفس الخادم
 
 البثّ يشارك هذا الخادم بدل صندوق منفصل. حزمة `infra/live/` ما زالت موجودة

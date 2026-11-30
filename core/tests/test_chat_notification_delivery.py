@@ -8,10 +8,11 @@ wrote a `Notification`. Only plain-text messages sent over the chat
 WebSocket (ChatConsumer.handle_chat_message -> notify_new_message) ever did.
 
 These tests assert the concrete, observable side effect of a real
-notification: a `Notification` row for the recipient with the right type —
-Firebase itself is not asserted (FCM only fires when a token happens to be
-configured; the row is written unconditionally by notify_push).
+notification. A chat message is pushed but no longer saved to the
+notifications list (it is read in the chats screen), so for messages the
+push call itself is asserted; an offer accepted or rejected is still saved.
 """
+from unittest.mock import patch
 import base64
 
 import pytest
@@ -52,23 +53,29 @@ def test_image_message_notifies_recipient():
     client, chat_id, owner, buyer, _item = make_item_chat()
 
     image = SimpleUploadedFile('photo.png', _PNG_1X1, content_type='image/png')
-    response = client.post(
-        f'/api/chats/{chat_id}/send_message/', {'content': '', 'attachment': image}, format='multipart',
-    )
+    with patch('core.notifications.notify_push') as push:
+        response = client.post(
+            f'/api/chats/{chat_id}/send_message/', {'content': '', 'attachment': image}, format='multipart',
+        )
     assert response.status_code == 201
 
-    assert Notification.objects.filter(user=owner, notification_type='new_message').exists()
+    assert push.call_args.args[0] == owner
+    assert '📷 صورة' in push.call_args.args[2]
+    assert push.call_args.kwargs['save'] is False
+    assert not Notification.objects.filter(user=owner, notification_type='new_message').exists()
 
 
 def test_offer_notifies_seller():
     client, chat_id, owner, _buyer, _item = make_item_chat()
 
-    response = client.post(
-        f'/api/chats/{chat_id}/send_offer/', {'offer_amount': '5.00', 'quantity': 1}, format='json',
-    )
+    with patch('core.notifications.notify_push') as push:
+        response = client.post(
+            f'/api/chats/{chat_id}/send_offer/', {'offer_amount': '5.00', 'quantity': 1}, format='json',
+        )
     assert response.status_code == 201
 
-    assert Notification.objects.filter(user=owner, notification_type='new_message').exists()
+    assert push.call_args.args[0] == owner
+    assert 'عرض سعر' in push.call_args.args[2]
 
 
 def test_accept_offer_notifies_buyer():
@@ -116,7 +123,8 @@ def test_store_chat_text_message_still_notifies_via_rest_send_message():
     chat_response = client.post('/api/chats/create_or_get_store/', {'store_id': store.id}, format='json')
     chat_id = chat_response.json()['data']['id']
 
-    response = client.post(f'/api/chats/{chat_id}/send_message/', {'content': 'hello'}, format='json')
+    with patch('core.notifications.notify_push') as push:
+        response = client.post(f'/api/chats/{chat_id}/send_message/', {'content': 'hello'}, format='json')
     assert response.status_code == 201
     assert Message.objects.filter(chat_id=chat_id, content='hello').exists()
-    assert Notification.objects.filter(user=owner, notification_type='new_message').exists()
+    assert push.call_args.args[0] == owner and 'hello' in push.call_args.args[2]

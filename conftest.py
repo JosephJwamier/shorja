@@ -34,6 +34,8 @@ def toy_prices_allowed(settings):
     trusted sales have tests of their own that set the real values."""
     settings.MIN_ITEM_PRICE = 0
     settings.MIN_TRUSTED_SALE = 0
+    settings.AUCTION_MIN_STARTING_PRICE = 0
+    settings.AUCTION_MIN_INCREMENT = 0
 
 
 @pytest.fixture(autouse=True)

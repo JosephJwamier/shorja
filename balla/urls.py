@@ -20,6 +20,7 @@ from two_factor.urls import urlpatterns as tf_urls
 from core.legal_views import legal_document_page
 from core import campaign_views, share_views
 from core.admin_site import enrol_on_server
+from core.monitoring.views import monitoring_view
 from core.auth_tokens import PolicyTokenObtainPairSerializer
 from core.throttling import LoginUsernameAddressThrottle, LoginUsernameThrottle
 from rest_framework.throttling import ScopedRateThrottle
@@ -74,6 +75,10 @@ urlpatterns = [
 
     # Admin — path is env-configurable so it isn't sitting at the
     # well-known /admin/ every scanner tries first (see ADMIN_URL_PATH).
+    # Before admin.site.urls, whose catch-all would otherwise read
+    # "monitoring" as an app label and 404 it.
+    path(settings.ADMIN_URL_PATH + 'monitoring/',
+         admin.site.admin_view(monitoring_view), name='admin-monitoring'),
     path(settings.ADMIN_URL_PATH, admin.site.urls),
 
     # Authentication - JWT

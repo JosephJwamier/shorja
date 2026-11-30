@@ -16,29 +16,22 @@ User = get_user_model()
 # (وليس عدّاد اتصالات) لتفادي أي تعقيد إضافي — الحد الأقصى (TTL) هو شبكة أمان
 # فقط لانقطاع غير سليم (مثل إغلاق التطبيق فجأة)؛ الاتصال/الانقطاع الطبيعيين
 # يضبطانه فوراً.
-_CHAT_PRESENCE_TTL = 600
-
-
-def _chat_presence_key(chat_id, user_id):
-    return f'chat_presence:{chat_id}:{user_id}'
-
-
 def mark_chat_present(chat_id, user_id):
-    from django.core.cache import cache
-    cache.set(_chat_presence_key(chat_id, user_id), True, _CHAT_PRESENCE_TTL)
+    from .chat_utils import presence_join
+    presence_join(chat_id, user_id)
 
 
 def mark_chat_absent(chat_id, user_id):
-    from django.core.cache import cache
-    cache.delete(_chat_presence_key(chat_id, user_id))
+    from .chat_utils import presence_leave
+    presence_leave(chat_id, user_id)
 
 
 def is_user_present_in_chat(chat_id, user_id):
     """True إن كانت لدى `user_id` هذه اللحظة اتصال WebSocket مفتوح بهذه
     المحادثة تحديداً — تُستخدم لتخطّي إشعار دفع مكرر لرسالة يراها أصلاً حيّاً،
     وكإشارة "متصل الآن" في واجهة المحادثة (ChatDetailSerializer.other_user_online)."""
-    from django.core.cache import cache
-    return bool(cache.get(_chat_presence_key(chat_id, user_id)))
+    from .chat_utils import is_present
+    return is_present(chat_id, user_id)
 
 
 def _touch_last_seen(user_id):
@@ -77,6 +70,9 @@ class ChatConsumer(AsyncWebsocketConsumer):
         )
 
         await self.accept()
+        # The app counts itself connected on this, not on opening the socket:
+        # a socket can open and never be accepted.
+        await self.send(text_data=json.dumps({'type': 'connected'}))
         await database_sync_to_async(mark_chat_present)(self.chat_id, self.user.id)
         await database_sync_to_async(_touch_last_seen)(self.user.id)
         await self.channel_layer.group_send(
@@ -101,9 +97,12 @@ class ChatConsumer(AsyncWebsocketConsumer):
         if getattr(self, 'user', None) and self.user.is_authenticated:
             await database_sync_to_async(mark_chat_absent)(self.chat_id, self.user.id)
             await database_sync_to_async(_touch_last_seen)(self.user.id)
+            # Another phone of theirs may still have this chat open.
+            still_here = await database_sync_to_async(is_user_present_in_chat)(
+                self.chat_id, self.user.id)
             await self.channel_layer.group_send(
                 self.room_group_name,
-                {'type': 'presence_update', 'user_id': self.user.id, 'is_online': False}
+                {'type': 'presence_update', 'user_id': self.user.id, 'is_online': still_here}
             )
 
         logger.info(f"User {self.user.username} disconnected from chat {self.chat_id}")
@@ -120,6 +119,10 @@ class ChatConsumer(AsyncWebsocketConsumer):
                 await self.handle_typing(data)
             elif message_type == 'read':
                 await self._mark_and_broadcast_read()
+            elif message_type == 'ping':
+                # The app's heartbeat keeps it counted as present.
+                await database_sync_to_async(_renew_presence)(self.chat_id, self.user.id)
+                await self.send(text_data=json.dumps({'type': 'pong'}))
 
         except json.JSONDecodeError:
             logger.error("Invalid JSON received")
@@ -139,22 +142,11 @@ class ChatConsumer(AsyncWebsocketConsumer):
             return
 
         # Save message to database
-        message = await self.save_message(message_content)
+        message = await self.save_message(message_content, data.get('reply_to'),
+                                          data.get('client_id'))
 
         # Send message to room group
-        await self.channel_layer.group_send(
-            self.room_group_name,
-            {
-                'type': 'chat_message',
-                'message': message_content,
-                'sender': self.user.username,
-                'sender_id': self.user.id,
-                'message_id': message['id'],
-                'timestamp': message['timestamp'],
-                'message_type': 'user',
-                'attachment_url': None,
-            }
-        )
+        await self.channel_layer.group_send(self.room_group_name, message['event'])
 
         # لا داعي لإشعار (دفع + بريد) إن كان الطرف الآخر بنفس المحادثة هذه
         # اللحظة — سيراها فوراً عبر البثّ أعلاه، فالإشعار هنا سيكون تكراراً
@@ -162,7 +154,7 @@ class ChatConsumer(AsyncWebsocketConsumer):
         recipient_id = await self.get_recipient_id()
         if recipient_id is None or not await database_sync_to_async(
                 is_user_present_in_chat)(self.chat_id, recipient_id):
-            await self.send_message_notification(message)
+            await self.send_message_notification(message['id'])
 
     async def handle_typing(self, data):
         """Handle typing indicator"""
@@ -193,7 +185,17 @@ class ChatConsumer(AsyncWebsocketConsumer):
             'offer_quantity': event.get('offer_quantity'),
             'offer_variant': event.get('offer_variant'),
             'offer_status': event.get('offer_status'),
+            'offer_expires_at': event.get('offer_expires_at'),
+            'reply_to': event.get('reply_to'),
+            # The sender's own echo carries back the id the app gave its
+            # pending bubble, so the right bubble is replaced.
+            'client_id': event.get('client_id'),
         }))
+
+    async def chat_event(self, event):
+        """A change to a message already shown: an offer answered, a message
+        edited or deleted for everyone."""
+        await self.send(text_data=json.dumps(event['payload']))
 
     async def typing_indicator(self, event):
         """Send typing indicator to WebSocket"""
@@ -260,22 +262,23 @@ class ChatConsumer(AsyncWebsocketConsumer):
         return blocked_between(chat.buyer_id, chat.seller_id)
 
     @database_sync_to_async
-    def save_message(self, content):
-        """Save message to database"""
+    def save_message(self, content, reply_to_id=None, client_id=None):
+        """Save message to database; returns its id and the room event."""
         from .models import Chat, Message
 
         chat = Chat.objects.get(id=self.chat_id)
+        reply_to = None
+        if reply_to_id:
+            # Only a message of this same chat can be quoted.
+            reply_to = Message.objects.filter(chat=chat, id=reply_to_id).select_related('sender').first()
         message = Message.objects.create(
             chat=chat,
             sender=self.user,
             content=content,
-            message_type='user'
+            message_type='user',
+            reply_to=reply_to,
         )
-
-        return {
-            'id': message.id,
-            'timestamp': message.created_at.isoformat()
-        }
+        return {'id': message.id, 'event': chat_message_event(message, client_id=client_id)}
 
     @database_sync_to_async
     def mark_messages_read(self):
@@ -293,19 +296,16 @@ class ChatConsumer(AsyncWebsocketConsumer):
             return 0
 
     @database_sync_to_async
-    def send_message_notification(self, message_data):
-        """Notify the other participant — push (FCM) + email."""
-        from .models import Chat
+    def send_message_notification(self, message_id):
+        """Notify the other participant about this very message. (It used to
+        take the chat's latest message, which by then could be a later one
+        from either side.)"""
+        from .models import Message
         from .notifications import notify_new_message
 
         try:
-            chat = Chat.objects.get(id=self.chat_id)
-            latest_message = chat.messages.latest('created_at')
-            # notify_new_message already sends both the FCM push (with the
-            # richer chat-list payload) and the email — a second, separate
-            # send_push_notification() call used to sit here too, silently
-            # double-notifying the recipient for every plain-text message.
-            notify_new_message(latest_message)
+            notify_new_message(Message.objects.select_related(
+                'chat__item', 'chat__store', 'sender').get(id=message_id))
         except Exception as e:
             logger.error(f"Error sending notification: {str(e)}")
 
@@ -679,6 +679,35 @@ def send_websocket_notification(user_id, notification_type, title, message, data
         logger.error(f"Error sending WebSocket notification: {str(e)}")
 
 
+def _renew_presence(chat_id, user_id):
+    from .chat_utils import presence_renew
+    presence_renew(chat_id, user_id)
+
+
+def chat_message_event(message, attachment_url=None, client_id=None):
+    """The room event for one message — the socket path and the REST path
+    (pictures, offers, system notes) send exactly this."""
+    from .chat_utils import offer_expires_at, reply_preview
+    expires = offer_expires_at(message)
+    return {
+        'type': 'chat_message',
+        'message': message.content,
+        'sender': message.sender.username if message.sender else 'System',
+        'sender_id': message.sender_id,
+        'message_id': message.id,
+        'timestamp': message.created_at.isoformat(),
+        'message_type': message.message_type,
+        'attachment_url': attachment_url,
+        'offer_amount': str(message.offer_amount) if message.offer_amount is not None else None,
+        'offer_quantity': message.offer_quantity,
+        'offer_variant': message.offer_variant_id,
+        'offer_status': message.offer_status,
+        'offer_expires_at': expires.isoformat() if expires else None,
+        'reply_to': reply_preview(message),
+        'client_id': client_id,
+    }
+
+
 def broadcast_chat_message(message, attachment_url=None):
     """
     Push a REST-created Message (e.g. an image upload) into the same
@@ -689,24 +718,32 @@ def broadcast_chat_message(message, attachment_url=None):
 
     try:
         async_to_sync(channel_layer.group_send)(
-            f'chat_{message.chat_id}',
-            {
-                'type': 'chat_message',
-                'message': message.content,
-                'sender': message.sender.username if message.sender else 'System',
-                'sender_id': message.sender_id,
-                'message_id': message.id,
-                'timestamp': message.created_at.isoformat(),
-                'message_type': message.message_type,
-                'attachment_url': attachment_url,
-                'offer_amount': str(message.offer_amount) if message.offer_amount is not None else None,
-                'offer_quantity': message.offer_quantity,
-                'offer_variant': message.offer_variant_id,
-                'offer_status': message.offer_status,
-            }
-        )
+            f'chat_{message.chat_id}', chat_message_event(message, attachment_url=attachment_url))
     except Exception as e:
         logger.error(f"Error broadcasting chat message: {str(e)}")
+
+
+def broadcast_chat_event(chat_id, payload):
+    """A change to a message already on both screens: `payload` goes to the
+    app as is — {'type': 'offer_updated' | 'message_edited' |
+    'message_deleted', ...}."""
+    channel_layer = get_channel_layer()
+    try:
+        async_to_sync(channel_layer.group_send)(
+            f'chat_{chat_id}', {'type': 'chat_event', 'payload': payload})
+    except Exception as e:
+        logger.error(f"Error broadcasting chat event: {str(e)}")
+
+
+def broadcast_offer_update(message):
+    from .chat_utils import offer_expires_at
+    expires = offer_expires_at(message)
+    broadcast_chat_event(message.chat_id, {
+        'type': 'offer_updated',
+        'message_id': message.id,
+        'offer_status': message.offer_status,
+        'offer_expires_at': expires.isoformat() if expires else None,
+    })
 
 
 def broadcast_live_event(session_id, event, data=None):

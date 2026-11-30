@@ -821,6 +821,38 @@ class Bid(models.Model):
         verbose_name_plural = 'المزايدات'
 
 
+class AuctionReminder(models.Model):
+    """«ذكّرني»: a push when an upcoming auction opens for bidding
+    (tasks.activate_upcoming_auctions). Sent once, then the row stays as a
+    record that it was sent."""
+    auction = models.ForeignKey(AuctionListing, on_delete=models.CASCADE, related_name='reminders')
+    user = models.ForeignKey(User, on_delete=models.CASCADE, related_name='auction_reminders')
+    sent_at = models.DateTimeField(null=True, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        unique_together = ('auction', 'user')
+        verbose_name = 'تذكير مزاد'
+        verbose_name_plural = 'تذكيرات المزادات'
+
+
+class AutoBid(models.Model):
+    """The most a bidder will pay: the platform bids for them, one step above
+    whoever overtakes them, until this ceiling (services.auto_bids). A ceiling
+    the price has passed is switched off and its owner told once."""
+    auction = models.ForeignKey(AuctionListing, on_delete=models.CASCADE, related_name='auto_bids')
+    user = models.ForeignKey(User, on_delete=models.CASCADE, related_name='auto_bids')
+    max_amount = models.DecimalField(max_digits=14, decimal_places=2)
+    is_active = models.BooleanField(default=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        unique_together = ('auction', 'user')
+        verbose_name = 'مزايدة تلقائية'
+        verbose_name_plural = 'المزايدات التلقائية'
+
+
 class ItemTransfer(models.Model):
     """
     Wholesale Ownership Transfer:
@@ -2181,6 +2213,8 @@ class Message(models.Model):
             ('accepted', 'Accepted'),
             ('rejected', 'Rejected'),
             ('expired', 'Expired'),
+            # The seller answered with a counter-offer of their own.
+            ('countered', 'Countered'),
         ],
         null=True,
         blank=True
@@ -2188,6 +2222,13 @@ class Message(models.Model):
 
     # Attachments
     attachment = models.FileField(upload_to='chat_attachments/', null=True, blank=True)
+
+    # «ردّ على»: the message this one answers, shown quoted above it.
+    reply_to = models.ForeignKey('self', on_delete=models.SET_NULL, null=True, blank=True,
+                                 related_name='+')
+    # «حذف للجميع»: the text and picture are gone for both sides; the row
+    # stays so the thread reads «حُذفت هذه الرسالة» where it was.
+    is_deleted_for_everyone = models.BooleanField(default=False)
 
     is_read = models.BooleanField(default=False)
     is_deleted_by_sender = models.BooleanField(default=False)
@@ -2928,6 +2969,8 @@ class Notification(models.Model):
         ('outbid', 'Outbid'),
         ('auction_won', 'Auction Won'),
         ('auction_ending_soon', 'Auction Ending Soon'),
+        ('auction_started', 'Auction Started'),
+        ('auto_bid_exhausted', 'Auto Bid Exhausted'),
         ('reservation_created', 'Reservation Created'),
         ('reservation_confirmed', 'Reservation Confirmed'),
         ('reservation_completed', 'Reservation Completed'),
@@ -3628,3 +3671,8 @@ class CampaignEvent(models.Model):
         ordering = ['-created_at']
         indexes = [models.Index(fields=['campaign', 'kind', 'created_at'],
                                 name='campaign_event_lookup')]
+
+
+# Monitoring's tables live beside their code (core/monitoring/models.py);
+# imported here so Django finds them as models of the core app.
+from .monitoring.models import DailyCounter, UserDailyActivity  # noqa: E402,F401

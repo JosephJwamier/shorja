@@ -370,6 +370,8 @@ def end_abandoned_live_sessions():
                     continue  # back, or ended, since the list was read
                 end_live_session(locked, reason='publisher_gone')
             ended += 1
+            from .monitoring.metrics import bump
+            bump('live.session_abandoned')
         except Exception as e:
             logger.error(f"Error ending abandoned live session {session.id}: {e}")
     return f"Ended {ended} abandoned live sessions"
@@ -547,12 +549,24 @@ def activate_upcoming_auctions():
     from django.utils import timezone
     from .models import AuctionListing
 
-    now = timezone.now()
+    from .auction_utils import broadcast_auction_room
+    from .notifications import notify_auction_started
 
-    updated = AuctionListing.objects.filter(
-        status='upcoming',
-        start_time__lte=now
-    ).update(status='active')
+    now = timezone.now()
+    due = list(AuctionListing.objects.filter(status='upcoming', start_time__lte=now)
+               .values_list('id', flat=True))
+    # The status filter again: a cancel between the two reads stays cancelled.
+    updated = AuctionListing.objects.filter(id__in=due, status='upcoming').update(status='active')
+
+    for auction in AuctionListing.objects.filter(id__in=due, status='active').select_related('item'):
+        broadcast_auction_room(auction.id, 'auction_started', {
+            'status': 'active', 'current_price': str(auction.current_price),
+            'end_time': auction.end_time.isoformat(),
+        })
+        try:
+            notify_auction_started(auction)
+        except Exception as e:
+            logger.error(f"Auction-started reminders failed for auction {auction.id}: {e}")
 
     return f"Activated {updated} auctions"
 

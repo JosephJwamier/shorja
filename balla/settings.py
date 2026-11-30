@@ -139,6 +139,7 @@ INSTALLED_APPS = [
     'django.contrib.sessions',
     'django.contrib.messages',
     'django.contrib.staticfiles',
+    'django.contrib.humanize',  # intcomma في صفحة المراقبة
 
     # Third party
     'rest_framework',
@@ -174,6 +175,10 @@ MIDDLEWARE = [
     # /static/ في الإنتاج، لكن هذه تضمن أن لوحة الإدارة تعمل حتى لو شُغّل
     # الحاوية خلف وكيل آخر أو بلا وكيل أصلاً.
     'whitenoise.middleware.WhiteNoiseMiddleware',
+    # بعد هذين لا قبلهما: الأمان أولاً دائماً، وwhitenoise لا يخدم /api/.
+    # ما زال يقيس كل ما بعده (الجلسات، والمصادقة، والعرض نفسه).
+    # لا يلمس إلا /api/ (core/monitoring/middleware.py).
+    'core.monitoring.middleware.MonitoringMiddleware',
     'corsheaders.middleware.CorsMiddleware',
     'django.contrib.sessions.middleware.SessionMiddleware',
     # Forces Arabic/RTL for the admin + its login pages only — the API
@@ -302,6 +307,8 @@ CELERY_TASK_SOFT_TIME_LIMIT = 25 * 60  # 25 minutes
 IMPORT_EXPORT_ESCAPE_FORMULAE_ON_EXPORT = True
 
 OFFER_VALID_HOURS = int(os.environ.get('OFFER_VALID_HOURS', '48'))
+# «حذف للجميع» في المحادثة: خلال هذه المدة من الإرسال فقط.
+CHAT_DELETE_FOR_EVERYONE_MINUTES = int(os.environ.get('CHAT_DELETE_FOR_EVERYONE_MINUTES', '60'))
 COUPON_MAX_PERCENT = int(os.environ.get('COUPON_MAX_PERCENT', '70'))
 # The smallest price anything can be sold at (the smallest note in use). A
 # 1-dinar "sale" was a confirmed sale and a review for nothing.
@@ -309,6 +316,10 @@ MIN_ITEM_PRICE = int(os.environ.get('MIN_ITEM_PRICE', '250'))
 # A sale counts toward a store's level, and earns its buyer a review, only
 # from this much: two friends otherwise built a diamond store of cheap sales.
 MIN_TRUSTED_SALE = int(os.environ.get('MIN_TRUSTED_SALE', '5000'))
+# An auction opens at no less than this, and every bid adds at least this
+# much: a 1-dinar step was a hundred bids that said nothing, and a push each.
+AUCTION_MIN_STARTING_PRICE = int(os.environ.get('AUCTION_MIN_STARTING_PRICE', '1000'))
+AUCTION_MIN_INCREMENT = int(os.environ.get('AUCTION_MIN_INCREMENT', '250'))
 WITHDRAWAL_MIN = int(os.environ.get('WITHDRAWAL_MIN', '5000'))
 WITHDRAWALS_MAX_PENDING = int(os.environ.get('WITHDRAWALS_MAX_PENDING', '2'))
 # من رفض الاستلام هذا العدد خلال هذه الأيام يدفع كاملاً قبل الشحن.
@@ -318,6 +329,25 @@ REFUSALS_WINDOW_DAYS = int(os.environ.get('REFUSALS_WINDOW_DAYS', '90'))
 # asked for and again on the object itself at finalize.
 REEL_MAX_VIDEO_BYTES = int(os.environ.get('REEL_MAX_VIDEO_BYTES', str(100 * 1024 * 1024)))
 REEL_MAX_UPLOADS_PER_DAY = int(os.environ.get('REEL_MAX_UPLOADS_PER_DAY', '30'))
+
+# ---------------------------------------------------------------- Monitoring
+# core/monitoring/. صفحة في الإدارة (/admin/monitoring/) وتنبيهات تيليجرام.
+# بلا TELEGRAM_* تعمل الصفحة وحدها ولا يُرسَل شيء.
+TELEGRAM_BOT_TOKEN = os.environ.get('TELEGRAM_BOT_TOKEN', '')
+TELEGRAM_ALERT_CHAT_ID = os.environ.get('TELEGRAM_ALERT_CHAT_ID', '')
+# ساعة تقرير الصباح بتوقيت بغداد.
+MONITOR_DAILY_REPORT_HOUR = int(os.environ.get('MONITOR_DAILY_REPORT_HOUR', '9'))
+# تذكير بعطلٍ لم يُصلَح، كل كم ساعة.
+MONITOR_REMIND_HOURS = int(os.environ.get('MONITOR_REMIND_HOURS', '6'))
+MONITOR_DISK_WARN_PCT = int(os.environ.get('MONITOR_DISK_WARN_PCT', '80'))
+MONITOR_DISK_FAIL_PCT = int(os.environ.get('MONITOR_DISK_FAIL_PCT', '90'))
+# سرعة منفذ خادم البث بالميغابت: منها تُحسب نسبة امتلاء شبكته.
+LIVE_UPLINK_MBPS = int(os.environ.get('LIVE_UPLINK_MBPS', '1000'))
+# نطاقات تُفحص شهاداتها، مفصولة بفواصل. فارغ = ALLOWED_HOSTS ونطاق البث.
+MONITOR_TLS_HOSTS = os.environ.get('MONITOR_TLS_HOSTS', '')
+# روابط تظهر في الصفحة (اختيارية).
+MONITOR_SENTRY_URL = os.environ.get('MONITOR_SENTRY_URL', '')
+MONITOR_CRASHLYTICS_URL = os.environ.get('MONITOR_CRASHLYTICS_URL', '')
 
 CELERY_BEAT_SCHEDULE = {
     # تذكير البائع بالتسليم — داخل نافذة الدوام وحدها.
@@ -436,6 +466,17 @@ CELERY_BEAT_SCHEDULE = {
     'auto-end-stale-live-sessions': {
         'task': 'core.tasks.auto_end_stale_live_sessions',
         'schedule': crontab(minute='*/15'),  # Every 15 minutes
+    },
+
+    # Monitoring (core/monitoring/tasks.py): the per-minute check is also
+    # the heartbeat that monitor_watchdog reads from the host's cron.
+    'monitor-tick': {
+        'task': 'core.monitoring.tasks.monitor_tick',
+        'schedule': crontab(minute='*'),
+    },
+    'monitor-daily-report': {
+        'task': 'core.monitoring.tasks.send_daily_report',
+        'schedule': crontab(hour=MONITOR_DAILY_REPORT_HOUR, minute=0),
     },
 
     # Reels
@@ -638,6 +679,14 @@ UNFOLD = {
         'show_search': True,
         'show_all_applications': False,
         'navigation': [
+            {
+                'title': 'المراقبة',
+                'items': [
+                    {'title': 'صحة النظام والنمو', 'icon': 'monitor_heart',
+                     'link': reverse_lazy('admin-monitoring'),
+                     'permission': 'core.monitoring.views.sidebar_permission'},
+                ],
+            },
             {
                 'title': 'النزاعات',
                 'items': [

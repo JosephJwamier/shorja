@@ -119,7 +119,10 @@ def test_23_new_models_plus_original_10_are_all_registered():
     # resolution console, not plain CRUD). itemimage/livesessionitem/bid:
     # deliberately inline-only (ItemImageInline/LiveSessionItemInline/
     # BidInline on their parent's admin) rather than standalone-registered.
-    deliberately_unregistered = {'dispute', 'itemimage', 'livesessionitem', 'bid'}
+    # dailycounter/userdailyactivity: raw monitoring rows, read only through
+    # the aggregated monitoring page (core/monitoring/views.py).
+    deliberately_unregistered = {'dispute', 'itemimage', 'livesessionitem', 'bid',
+                                 'dailycounter', 'userdailyactivity'}
     all_core_models = {m._meta.model_name for m in apps.get_app_config('core').get_models()}
     unregistered = all_core_models - registered - deliberately_unregistered
     assert unregistered == set(), f'models still missing from the admin: {unregistered}'
@@ -136,7 +139,8 @@ def test_every_registered_model_changelist_page_loads():
     client.force_login(_superuser())
 
     core_models = {m._meta.model_name: m for m in apps.get_app_config('core').get_models()}
-    skip = {'dispute', 'itemimage', 'livesessionitem', 'bid'}
+    skip = {'dispute', 'itemimage', 'livesessionitem', 'bid',
+            'dailycounter', 'userdailyactivity'}
 
     failures = []
     for model_name, model in core_models.items():

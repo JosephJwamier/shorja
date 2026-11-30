@@ -27,7 +27,7 @@ from .models import (
     DeliveryCompany, DeliveryOrder, CashSettlement, DeliveryBatch,
     Wallet, Notification, DepositRequest, WithdrawalRequest,
     Reel, ReelLike, ReelComment, ReelView, SavedReel,
-    ReelCommentLike, ReelNotInterested,
+    ReelCommentLike, ReelNotInterested, AuctionReminder, AutoBid,
     ItemVariant, PaymentIntent, StoreBadge, DeliveryRate, UserBlock, DisputeReply, DisputeImage,
     InstallmentPlan, InstallmentCollection, InstallmentReversal,
     LiveSessionViewer, LiveSessionBan, LiveSessionModerator, UserCategoryAffinity,
@@ -1195,6 +1195,25 @@ class ReelCommentLikeAdmin(ModelAdmin):
     search_fields = ('user__username', 'comment__content')
     raw_id_fields = ('user', 'comment')
     list_select_related = ('user', 'comment')
+
+
+@admin.register(AuctionReminder)
+class AuctionReminderAdmin(ModelAdmin):
+    """«ذكّرني» على المزادات القادمة: من طلبه، وهل أُرسل."""
+    list_display = ('user', 'auction', 'sent_at', 'created_at')
+    search_fields = ('user__username',)
+    raw_id_fields = ('user', 'auction')
+    list_select_related = ('user', 'auction', 'auction__item')
+
+
+@admin.register(AutoBid)
+class AutoBidAdmin(ModelAdmin):
+    """الحد الأعلى الذي يزايد عنه النظام — للتشخيص عند نزاع على مزاد."""
+    list_display = ('user', 'auction', 'max_amount', 'is_active', 'updated_at')
+    list_filter = ('is_active',)
+    search_fields = ('user__username',)
+    raw_id_fields = ('user', 'auction')
+    list_select_related = ('user', 'auction', 'auction__item')
 
 
 @admin.register(ReelNotInterested)

@@ -35,6 +35,7 @@ from rest_framework.response import Response
 from rest_framework.views import APIView
 
 from .models import LiveSession
+from .monitoring.metrics import bump, bump_once
 from .services.live_media.base import MediaProviderError
 from .services.live_media.srs import (
     ROLE_PUBLISHER, ROLE_SUBSCRIBER, make_stream_token, remember_client, verify_stream_token,
@@ -152,6 +153,7 @@ class SrsHookView(APIView):
             noted = LiveSession.objects.filter(pk=session.pk, publisher_left_at__isnull=True).update(
                 publisher_left_at=timezone.now())
             if noted:
+                bump('live.publisher_left')
                 # The picture froze for everyone watching: say why.
                 from .consumers import broadcast_live_event
                 broadcast_live_event(session.id, 'seller_away', {})
@@ -166,6 +168,7 @@ class SrsHookView(APIView):
         if not _may_play(session, user_id):
             return Response(DENY)
         remember_client(str(body.get("client_id") or ""), user_id)
+        bump('live.play.webrtc')
         return Response(OK)
 
     def handle_on_stop(self, session, token, body):
@@ -497,5 +500,8 @@ class HlsPlaylistView(HlsSecretMixin, APIView):
             return Response(status=502)
         if body is None:
             return Response(status=404)
+        # Once per viewer per stream: the player re-reads this every two
+        # seconds, and counting reads would count seconds, not viewers.
+        bump_once('live.play.hls', f'{stream}:{user_id}')
         return HttpResponse(sign_playlist(body, stream, user_id),
                             content_type="application/vnd.apple.mpegurl")

@@ -200,3 +200,10 @@ media_rclone copy /app/media r2:shorjeh-backups/media/ \
     --transfers 8 --checkers 16 --stats-one-line --stats 1m
 
 echo "[backup] ok ${STAMP} (db $(numfmt --to=iec "${SIZE}") / media ${SRC_FILES} files)"
+
+# تُعلن النجاح لصفحة المراقبة (core/monitoring/health.check_backup)، بعد كل
+# خطوة لا قبلها. `|| true`: النسخة نجحت فعلاً، وتعذّر الإعلان عنها لا يجعلها
+# فاشلة. وإن لم يصل الإعلان ليلتين تتحوّل الخانة إلى الأحمر وينبَّه عليها.
+STEP="إعلان النجاح للمراقبة"
+docker compose -f deploy/docker-compose.yml exec -T web \
+    python manage.py monitor_mark backup.ok >/dev/null 2>&1 || true

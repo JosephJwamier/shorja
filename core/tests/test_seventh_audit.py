@@ -3,6 +3,7 @@ import io
 from datetime import timedelta
 from decimal import Decimal as D
 import pytest
+from django.conf import settings
 from django.contrib.auth.models import Group
 from django.core.cache import cache
 from django.db import transaction
@@ -219,7 +220,11 @@ def test_finance_settles_held_money(w):
 def test_a_fresh_offer_still_works(w):
     ch = Chat.objects.create(item=w.item, buyer=w.buyer, seller=w.seller)
     m = Message.objects.create(chat=ch, sender=w.buyer, message_type='offer', offer_amount=50000, offer_quantity=1, offer_status='pending', content='x')
-    Message.objects.filter(pk=m.pk).update(created_at=timezone.now() - timedelta(days=30))
+    # Made long ago but still pending (a pending offer lapses after
+    # OFFER_VALID_HOURS, see core/chat_utils.py): accepting it now starts
+    # the reservation clock now, not from when it was made.
+    Message.objects.filter(pk=m.pk).update(
+        created_at=timezone.now() - timedelta(hours=settings.OFFER_VALID_HOURS - 1))
     assert api(w.seller).post(f'/api/messages/{m.id}/accept_offer/').status_code == 200
     x = api(w.buyer).post('/api/reservations/create_reservation/', {'item_id': w.item.id, 'quantity': 1, 'delivery_location_id': w.loc.id, 'offer_message_id': m.id}, format='json')
     assert x.status_code == 201, x.data
