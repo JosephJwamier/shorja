@@ -57,3 +57,30 @@ def is_iraqi_mobile(national):
         len(national) == 10
         and national.startswith(VALID_MOBILE_PREFIXES)
     )
+
+
+def clean_store_contact(value, *, whatsapp=False):
+    """A store's phone or WhatsApp number, cleaned — or ValueError with the
+    Arabic message to show.
+
+    Iraqi mobiles come back as +964…, so wa.me and tel: both work from one
+    form. A store phone may also be a landline (07xx is not the only number a
+    shop answers), kept as its digits. WhatsApp must reach a phone, so it is a
+    mobile — Iraqi, or a foreign one written with its country code.
+    """
+    if not (value or '').strip():
+        return ''
+    canonical = to_e164(value)
+    if canonical:
+        return canonical
+    raw = value.strip()
+    digits = re.sub(r'\D', '', raw)
+    if whatsapp:
+        international = raw.startswith('+') or digits.startswith('00')
+        digits = digits[2:] if digits.startswith('00') else digits
+        if international and not digits.startswith('964') and 8 <= len(digits) <= 15:
+            return '+' + digits
+        raise ValueError('رقم واتساب غير صالح — اكتب رقم موبايل مثل 07701234567')
+    if re.fullmatch(r'[\d\s\-+()]+', raw) and digits.startswith('0') and 7 <= len(digits) <= 11:
+        return digits
+    raise ValueError('رقم هاتف غير صالح — اكتب رقماً مثل 07701234567')

@@ -236,6 +236,10 @@ class UserStore(models.Model):
     logo = models.ImageField(upload_to='store_logos/', validators=[validate_image], null=True, blank=True)
     cover_image = models.ImageField(upload_to='store_covers/', validators=[validate_image], null=True, blank=True)
     is_active = models.BooleanField(default=True)
+    # The platform closed it (a report, or the admin action). is_active alone
+    # could not tell that apart from the owner pausing it, so the owner's own
+    # switch reopened a store the platform had shut. Only staff clear this.
+    suspended_by_admin = models.BooleanField(default=False)
     phone_number = models.CharField(
         max_length=20, blank=True,
         help_text="رقم هاتف المتجر للتواصل"
@@ -427,6 +431,28 @@ def record_interest(user, category, weight=1):
     )
     if not created:
         UserCategoryAffinity.objects.filter(pk=affinity.pk).update(score=models.F('score') + weight)
+    # «مقترح لك» is cached per user: drop it so the next home load reflects
+    # what they just did, not what they did half an hour ago.
+    try:
+        from django.core.cache import cache
+        cache.delete(f'recommended_listing_ids:{user.id}')
+    except Exception:
+        pass
+
+
+class ListingView(models.Model):
+    """An item a signed-in user opened, for «شاهدتها مؤخراً». One row per
+    (user, item); opening it again only moves viewed_at."""
+    user = models.ForeignKey(User, on_delete=models.CASCADE, related_name='listing_views')
+    item = models.ForeignKey('Item', on_delete=models.CASCADE, related_name='views')
+    viewed_at = models.DateTimeField(default=timezone.now)
+
+    class Meta:
+        unique_together = ('user', 'item')
+        indexes = [models.Index(fields=['user', '-viewed_at'])]
+
+    def __str__(self):
+        return f'{self.user_id} saw {self.item_id}'
 
 
 # Coarse package-size tiers, used only to decide how many reservations from

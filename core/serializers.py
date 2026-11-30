@@ -2713,6 +2713,14 @@ class ResetPasswordSerializer(serializers.Serializer):
         return data
 
 
+def _store_contact(value, *, whatsapp=False):
+    from .phone_utils import clean_store_contact
+    try:
+        return clean_store_contact(value, whatsapp=whatsapp)
+    except ValueError as exc:
+        raise serializers.ValidationError(str(exc))
+
+
 class UserStoreCreateSerializer(serializers.Serializer):
     """Serializer for creating a user store"""
     name = serializers.CharField(
@@ -2760,6 +2768,12 @@ class UserStoreCreateSerializer(serializers.Serializer):
             raise serializers.ValidationError('اسم المتجر مطلوب')
         return check_display_name(value.strip())
 
+    def validate_phone_number(self, value):
+        return _store_contact(value)
+
+    def validate_whatsapp_number(self, value):
+        return _store_contact(value, whatsapp=True)
+
 
 class UserStoreUpdateSerializer(serializers.ModelSerializer):
     """Serializer for updating store details"""
@@ -2774,17 +2788,25 @@ class UserStoreUpdateSerializer(serializers.ModelSerializer):
         model = UserStore
         fields = [
             'name', 'description', 'logo', 'cover_image', 'default_location_id',
-            'is_active', 'phone_number', 'whatsapp_number',
+            'phone_number', 'whatsapp_number',
         ]
+        # No is_active: opening and closing go through toggle_active, which
+        # refuses a store the platform suspended. Older app builds still send
+        # it with every edit; it is ignored.
         extra_kwargs = {
             'name': {'required': False},
             'description': {'required': False},
             'logo': {'required': False},
             'cover_image': {'required': False},
-            'is_active': {'required': False},
             'phone_number': {'required': False},
             'whatsapp_number': {'required': False},
         }
+
+    def validate_phone_number(self, value):
+        return _store_contact(value)
+
+    def validate_whatsapp_number(self, value):
+        return _store_contact(value, whatsapp=True)
 
     def validate_name(self, value):
         """Ensure store name is not empty"""
@@ -2860,8 +2882,10 @@ class UserStoreSerializer(serializers.ModelSerializer):
             'is_following', 'followers_count', 'positive_review_percent',
             'communication_rating', 'total_sold', 'live_session_id',
             'phone_number', 'whatsapp_number', 'level', 'badges',
+            'suspended_by_admin',
         ]
-        read_only_fields = ['user', 'created_at', 'rating', 'level', 'badges']
+        read_only_fields = ['user', 'created_at', 'rating', 'level', 'badges',
+                            'suspended_by_admin']
 
     def get_badges(self, obj):
         # Granted badges then the performance level, in display order —
@@ -2883,7 +2907,8 @@ class UserStoreSerializer(serializers.ModelSerializer):
         """Count total items owned by this user"""
         if hasattr(obj, 'n_items'):
             return obj.n_items
-        return Item.objects.filter(owner=obj.user).count()
+        # Deleted (archived) items are gone from the owner's list too.
+        return Item.objects.filter(owner=obj.user).exclude(status='archived').count()
 
     def get_total_active_items(self, obj):
         """Count active items (including those being resold)"""

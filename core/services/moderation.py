@@ -89,6 +89,23 @@ def close_store(store):
     return store
 
 
+def suspend_store(store):
+    """The platform closes a store. Unlike close_store, which the owner's own
+    switch also uses, this marks it so that switch cannot reopen it."""
+    if not store.suspended_by_admin:
+        store.suspended_by_admin = True
+        store.save(update_fields=['suspended_by_admin'])
+    return close_store(store)
+
+
+def lift_store_suspension(store):
+    """Staff reopen a store they closed."""
+    store.suspended_by_admin = False
+    store.is_active = True
+    store.save(update_fields=['suspended_by_admin', 'is_active'])
+    return store
+
+
 def stop_live_session(session):
     """Emergency-stops an active broadcast using the same end_live_session()
     the owner's own "end stream" button and the stale-session cleanup task
@@ -130,9 +147,8 @@ def resolve_report(report, *, new_status, action_taken='none', admin_notes='', a
             suspend_user(report.reported_user, reason=admin_notes or 'بلاغ من المستخدمين', actor=actor)
         elif action_taken == 'store_suspended':
             # UserStore has no admin_notes field to attribute a reason to —
-            # matches the existing deactivate_stores_action in admin.py,
-            # which also flips is_active with no reason trail.
-            close_store(report.reported_store)
+            # matches the existing deactivate_stores_action in admin.py.
+            suspend_store(report.reported_store)
         elif action_taken == 'reel_archived':
             archive_reel(report.reported_reel, reason=admin_notes or 'بلاغ من المستخدمين', actor=actor)
 

@@ -49,7 +49,7 @@ def with_store_numbers(queryset, viewer=None):
 
     live_status = ['active', 'reserved']
     queryset = queryset.annotate(
-        n_items=count(Item.objects.filter(owner=OuterRef('user')), 'owner'),
+        n_items=count(Item.objects.filter(owner=OuterRef('user')).exclude(status='archived'), 'owner'),
         n_owned_active=count(Item.objects.filter(
             owner=OuterRef('user'), status__in=live_status), 'owner'),
         n_held_active=count(Item.objects.filter(

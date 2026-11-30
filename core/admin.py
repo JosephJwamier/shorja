@@ -30,13 +30,14 @@ from .models import (
     ReelCommentLike, ReelNotInterested, AuctionReminder, AutoBid,
     ItemVariant, PaymentIntent, StoreBadge, DeliveryRate, UserBlock, DisputeReply, DisputeImage,
     InstallmentPlan, InstallmentCollection, InstallmentReversal,
-    LiveSessionViewer, LiveSessionBan, LiveSessionModerator, UserCategoryAffinity,
+    LiveSessionViewer, LiveSessionBan, LiveSessionModerator, UserCategoryAffinity, ListingView,
     Campaign, CampaignEvent,
 )
 from .services.disputes import resolve_dispute, DisputeResolutionError
 from .services.withdrawals import approve_withdrawal, reject_withdrawal, WithdrawalReviewError
 from .services.moderation import (
-    archive_item, archive_reel, close_store, reactivate_user, stop_live_session, suspend_user,
+    archive_item, archive_reel, lift_store_suspension, reactivate_user, stop_live_session,
+    suspend_store, suspend_user,
     resolve_report, ReportResolutionError,
 )
 from .services.support import SUPPORT_USERNAME
@@ -279,9 +280,9 @@ class StoreBadgeInline(TabularInline):
 
 @admin.register(UserStore)
 class UserStoreAdmin(ModelAdmin):
-    list_display = ('name', 'user', 'is_active', 'rating', 'level_badge', 'badges_display',
+    list_display = ('name', 'user', 'is_active', 'suspended_by_admin', 'rating', 'level_badge', 'badges_display',
                     'phone_number', 'created_at')
-    list_filter = ('is_active', 'level', 'badges__kind')
+    list_filter = ('is_active', 'suspended_by_admin', 'level', 'badges__kind')
     search_fields = ('name', 'user__username', 'phone_number', 'whatsapp_number')
     raw_id_fields = ('user', 'default_location')
     list_select_related = ('user',)
@@ -387,13 +388,16 @@ class UserStoreAdmin(ModelAdmin):
     def deactivate_stores_action(self, request, queryset):
         count = 0
         for store in queryset.filter(is_active=True):
-            close_store(store)  # and its stream on air, if any
+            suspend_store(store)  # its stream on air ends; the owner cannot reopen it
             count += 1
         self.message_user(request, f'تم تعطيل {count} متجر.', level=messages.SUCCESS)
 
     @admin.action(description='تفعيل المتاجر المحددة', permissions=['change'])
     def activate_stores_action(self, request, queryset):
-        count = queryset.filter(is_active=False).update(is_active=True)
+        count = 0
+        for store in queryset.filter(Q(is_active=False) | Q(suspended_by_admin=True)):
+            lift_store_suspension(store)
+            count += 1
         self.message_user(request, f'تم تفعيل {count} متجر.', level=messages.SUCCESS)
 
 
@@ -1978,6 +1982,19 @@ class UserCategoryAffinityAdmin(ModelAdmin):
     list_display = ('user', 'category', 'score', 'updated_at')
     raw_id_fields = ('user', 'category')
     list_select_related = ('user', 'category')
+
+    def has_add_permission(self, request):
+        return False
+
+
+@admin.register(ListingView)
+class ListingViewAdmin(ModelAdmin):
+    """«شاهدتها مؤخراً» and the dashboard's visit counts. Written by the app,
+    read here only."""
+    list_display = ('user', 'item', 'viewed_at')
+    raw_id_fields = ('user', 'item')
+    list_select_related = ('user', 'item')
+    date_hierarchy = 'viewed_at'
 
     def has_add_permission(self, request):
         return False

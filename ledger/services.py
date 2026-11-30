@@ -147,6 +147,101 @@ def open_balances(store):
     }
 
 
+STALE_DAYS = 30
+
+
+def today_glance(store):
+    """The card the seller opens the app for: today's takings against
+    yesterday's and the same day last week, and the cash that should be in
+    the drawer — cash sales and debts paid in, less what was paid out. An
+    app sale is not in the drawer (it lands in the wallet)."""
+    now = timezone.localtime()
+    day = now.replace(hour=0, minute=0, second=0, microsecond=0)
+    t = summarize(store, day, day + timedelta(days=1))
+    live = LedgerEntry.objects.filter(store=store, is_void=False, kind__in=LedgerEntry.SALE_KINDS)
+
+    def revenue_on(start):
+        return _sum(live, occurred_at__gte=start, occurred_at__lt=start + timedelta(days=1))
+
+    return {
+        'revenue': t['revenue'],
+        'sales_count': t['sales_count'],
+        'sales_app': t['sales_app'],
+        'drawer': t['sales_cash'] + t['payments_in'] - t['expenses'] - t['payments_out'],
+        'expenses': t['expenses'] + t['purchases'],
+        'yesterday_revenue': revenue_on(day - timedelta(days=1)),
+        'last_week_revenue': revenue_on(day - timedelta(days=7)),
+    }
+
+
+def attention(owner):
+    """What waits on the seller in the app itself, each a number the
+    dashboard turns into a row that opens the place to act."""
+    from django.conf import settings
+    from core.models import AuctionListing, Message
+
+    unread = (Message.objects.filter(chat__seller=owner, is_read=False, sender__isnull=False)
+              .exclude(sender=owner).values('chat_id').distinct().count())
+    fresh_since = timezone.now() - timedelta(hours=getattr(settings, 'OFFER_VALID_HOURS', 48))
+    offers = Message.objects.filter(
+        chat__seller=owner, message_type='offer', offer_status='pending',
+        created_at__gte=fresh_since).count()
+    now = timezone.now()
+    quiet_auctions = (AuctionListing.objects
+                      .filter(item__owner=owner, status='active',
+                              end_time__gt=now, end_time__lte=now + timedelta(hours=24))
+                      .filter(bids__isnull=True).count())
+    return {
+        'unread_chats': unread,
+        'pending_offers': offers,
+        'quiet_auctions': quiet_auctions,
+    }
+
+
+def traffic(store, start, end):
+    """Who looked: product opens in the period (one per person per product —
+    reopening only moves the time), distinct visitors, new followers, and the
+    products people open but nobody buys."""
+    from core.models import ListingView, StoreFollow
+
+    owner = store.user
+    views = ListingView.objects.filter(item__owner=owner, viewed_at__gte=start, viewed_at__lt=end)
+    sold_ids = set(
+        LedgerEntry.objects.filter(store=store, is_void=False, kind__in=LedgerEntry.SALE_KINDS,
+                                   occurred_at__gte=start, occurred_at__lt=end,
+                                   item__isnull=False).values_list('item_id', flat=True))
+    looked_not_bought = [
+        row for row in views.values('item_id', 'item__title')
+        .annotate(views=Count('id')).order_by('-views')[:20]
+        if row['item_id'] not in sold_ids and row['views'] >= 3
+    ][:3]
+    return {
+        'views': views.count(),
+        'visitors': views.values('user_id').distinct().count(),
+        'new_followers': StoreFollow.objects.filter(
+            store=store, created_at__gte=start, created_at__lt=end).count(),
+        'looked_not_bought': looked_not_bought,
+    }
+
+
+def stale_items(store):
+    """Active items that have sat for over a month without one sale —
+    the ones to discount, show in a live, or move."""
+    from core.models import Item
+
+    since = timezone.now() - timedelta(days=STALE_DAYS)
+    sold_recently = (LedgerEntry.objects.filter(
+        store=store, is_void=False, kind__in=LedgerEntry.SALE_KINDS,
+        occurred_at__gte=since, item__isnull=False).values_list('item_id', flat=True))
+    rows = (Item.objects.filter(owner=store.user, status='active', created_at__lt=since)
+            .exclude(pk__in=sold_recently)
+            .order_by('created_at')
+            .values('id', 'title', 'created_at')[:5])
+    now = timezone.now()
+    return [{'item_id': r['id'], 'title': r['title'],
+             'days': (now - r['created_at']).days} for r in rows]
+
+
 def dashboard(store, period='month', start=None, end=None):
     """The store owner's one-screen view: money (from the book) plus the
     operational bits only the app knows (stock, orders, followers)."""
@@ -185,6 +280,7 @@ def dashboard(store, period='month', start=None, end=None):
         'previous': {
             'revenue': previous['revenue'],
             'expenses': previous['expenses'],
+            'purchases': previous['purchases'],
             'net': previous['net'],
             'sales_count': previous['sales_count'],
         },
@@ -198,6 +294,10 @@ def dashboard(store, period='month', start=None, end=None):
         'followers': StoreFollow.objects.filter(store=store).count(),
         'rating': store.rating,
         'top_items': list(top_items),
+        'today': today_glance(store),
+        'attention': attention(owner),
+        'traffic': traffic(store, s, e),
+        'stale_items': stale_items(store),
     }
 
 

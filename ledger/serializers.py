@@ -197,6 +197,10 @@ class DashboardSerializer(serializers.Serializer):
     followers = serializers.IntegerField()
     rating = serializers.DecimalField(max_digits=3, decimal_places=2)
     top_items = serializers.ListField(child=serializers.DictField())
+    today = serializers.DictField()
+    attention = serializers.DictField()
+    traffic = serializers.DictField()
+    stale_items = serializers.ListField(child=serializers.DictField())
 
     def get_balances(self, obj):
         b = obj['balances']

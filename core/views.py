@@ -53,7 +53,7 @@ from rest_framework.permissions import IsAuthenticated, AllowAny,IsAdminUser
 from rest_framework.pagination import PageNumberPagination
 from django_filters.rest_framework import DjangoFilterBackend
 from django.db import transaction, IntegrityError
-from django.db.models import Q, Count, F, Exists, OuterRef, Prefetch, Subquery, Value
+from django.db.models import Q, Count, DecimalField, ExpressionWrapper, F, Exists, OuterRef, Prefetch, Subquery, Value
 from django.db.models.functions import Greatest
 from django.core.cache import cache
 from django.shortcuts import get_object_or_404
@@ -76,7 +76,7 @@ from .models import (ItemImage, ItemVariant, Location,
     ProductReview, StoreReview, StoreFollow, StoreCoupon, CouponCollection,
     LiveSession, LiveSessionItem, LiveSessionLike, LiveSessionComment, LiveSessionViewer,
     LiveSessionModerator, LiveSessionBan,
-    UserCategoryAffinity, record_interest,
+    UserCategoryAffinity, ListingView, record_interest,
     Reel, ReelLike, ReelComment, ReelView, SavedReel, Favorite,
     ReelCommentLike, ReelNotInterested,
 )
@@ -448,6 +448,15 @@ class UserViewSet(viewsets.ModelViewSet):
             delete_user_reels(user)
 
         return Response({'success': True, 'message': 'تم حذف الحساب بنجاح.'})
+
+
+class _MineItemsPagination(PageNumberPagination):
+    """The owner's own list may ask for up to 100 a page: the app keeps the
+    whole shelf in memory (the quick-sale sheet picks from it), and 20 a page
+    meant a request per twenty items."""
+    page_size = 20
+    page_size_query_param = 'page_size'
+    max_page_size = 100
 
 
 class ItemViewSet(viewsets.ModelViewSet):
@@ -939,8 +948,12 @@ class ItemViewSet(viewsets.ModelViewSet):
                 'message': 'لا يوجد مزاد لهذا المنتج'
             }, status=status.HTTP_404_NOT_FOUND)
 
-        # Only allow updating upcoming or active auctions
-        if auction.status == 'ended':
+        # An auction that ended or was cancelled with nobody bidding can be put
+        # up again on the same row (AuctionListing is one-to-one with its item,
+        # so a second create_auction cannot). One that sold cannot.
+        relisting = auction.status in ('ended', 'cancelled')
+        if auction.status == 'completed' or (relisting and (
+                auction.winner_id is not None or item.status != 'draft')):
             return Response({
                 'success': False,
                 'message': 'لا يمكن تعديل مزاد منتهٍ'
@@ -964,6 +977,11 @@ class ItemViewSet(viewsets.ModelViewSet):
                     end_time = serializer.validated_data.get('end_time', auction.end_time)
 
                     if end_time <= now:
+                        if relisting:
+                            return Response({
+                                'success': False,
+                                'message': 'اختر وقت نهاية في المستقبل لإعادة طرح المزاد',
+                            }, status=status.HTTP_400_BAD_REQUEST)
                         new_status = 'ended'
                     elif start_time <= now:
                         new_status = 'active'
@@ -976,6 +994,13 @@ class ItemViewSet(viewsets.ModelViewSet):
                             'starting_price', auction.starting_price
                         )
                     )
+                    if relisting:
+                        # On sale again: the item shows, and the old round's
+                        # reminders and ceilings do not carry over.
+                        item.status = 'active'
+                        item.save(update_fields=['status'])
+                        AuctionReminder.objects.filter(auction=auction).delete()
+                        AutoBid.objects.filter(auction=auction).update(is_active=False)
 
                 return Response({
                     'success': True,
@@ -991,6 +1016,79 @@ class ItemViewSet(viewsets.ModelViewSet):
             'message': _first_error_message(serializer.errors),
             'errors': serializer.errors
         }, status=status.HTTP_400_BAD_REQUEST)
+
+    # The owner's own list for متجري. The public list (`?owner=`) is built for
+    # visitors: it handed the owner their deleted items with the rest and the
+    # app read only its first page. Filters by what the owner manages.
+    MINE_FILTERS = {
+        'active': Q(status='active'),
+        'paused': Q(status='draft', fixed_listing__isnull=False),
+        'draft': Q(status='draft', fixed_listing__isnull=True),
+        'reserved': Q(status='reserved'),
+        'sold': Q(status__in=['sold', 'transferred']),
+    }
+
+    @action(detail=False, methods=['get'], permission_classes=[IsAuthenticated])
+    def mine(self, request):
+        """GET /items/mine/?filter=active|paused|draft|reserved|sold&q=...
+
+        Paginated, newest first, never the deleted (archived) ones. `counts`
+        rides along so the app's filter chips show how many each holds."""
+        base = Item.objects.filter(owner=request.user).exclude(status='archived')
+        counts = base.aggregate(
+            all=Count('pk'),
+            **{key: Count('pk', filter=q) for key, q in self.MINE_FILTERS.items()},
+        )
+        queryset = base
+        key = request.query_params.get('filter')
+        if key in self.MINE_FILTERS:
+            queryset = queryset.filter(self.MINE_FILTERS[key])
+        q = (request.query_params.get('q') or '').strip()
+        if q:
+            queryset = queryset.filter(Q(title__icontains=q) | Q(name_ar__icontains=q))
+        queryset = item_related(queryset).order_by('-created_at', '-id')
+        paginator = _MineItemsPagination()
+        page = paginator.paginate_queryset(queryset, request, view=self)
+        data = ItemSerializer(page, many=True, context={'request': request}).data
+        response = paginator.get_paginated_response(data)
+        response.data['counts'] = counts
+        return response
+
+    @action(detail=True, methods=['post'], url_path='set_paused',
+            permission_classes=[IsAuthenticated])
+    def set_paused(self, request, pk=None):
+        """POST {paused: true|false}. A fixed-price item leaves sale and comes
+        back without losing its price. Paused is status 'draft' with its
+        listing kept — the same hidden state a fresh item has."""
+        item = get_object_or_404(Item, pk=pk)
+        if item.owner_id != request.user.id:
+            return Response({'success': False, 'message': 'هذا ليس منتجك'},
+                            status=status.HTTP_403_FORBIDDEN)
+        paused = str(request.data.get('paused', '')).strip().lower() in ('1', 'true', 'yes', 'on')
+        if getattr(item, 'fixed_listing', None) is None:
+            return Response({'success': False,
+                             'message': 'الإيقاف للمنتج المعروض بسعر ثابت فقط'},
+                            status=status.HTTP_400_BAD_REQUEST)
+        if paused:
+            if item.status != 'active':
+                return Response({'success': False, 'message': 'المنتج ليس معروضاً الآن'},
+                                status=status.HTTP_400_BAD_REQUEST)
+            item.status = 'draft'
+        else:
+            if item.status != 'draft':
+                return Response({'success': False, 'message': 'المنتج ليس متوقفاً'},
+                                status=status.HTTP_400_BAD_REQUEST)
+            if item.quantity <= 0:
+                return Response({'success': False,
+                                 'message': 'الكمية صفر — زد الكمية أولاً ثم أعد العرض'},
+                                status=status.HTTP_400_BAD_REQUEST)
+            item.status = 'active'
+        item.save(update_fields=['status'])
+        return Response({
+            'success': True,
+            'message': 'أُوقف عرض المنتج' if paused else 'عاد المنتج للعرض',
+            'data': ItemSerializer(item, context={'request': request}).data,
+        })
 
     @swagger_auto_schema(
         operation_description="البحث عن منتجات قريبة من إحداثيات معينة",
@@ -1176,7 +1274,9 @@ class FixedPriceListingViewSet(SafeRankingCacheMixin, viewsets.ReadOnlyModelView
     # Affinity (and thus this feed) drifts slowly — a longer TTL than `similar`
     # is deliberate: it means most home-screen loads hit the cache instead of
     # re-ranking per request, which is what keeps this cheap at low traffic.
-    RECOMMENDED_CACHE_TTL = 1800  # 30 minutes
+    # Ten minutes, and record_interest drops a user's entry the moment they
+    # act — it used to be half an hour of yesterday's picks.
+    RECOMMENDED_CACHE_TTL = 600
 
     @action(detail=True, methods=['get'])
     def similar(self, request, pk=None):
@@ -1232,9 +1332,99 @@ class FixedPriceListingViewSet(SafeRankingCacheMixin, viewsets.ReadOnlyModelView
         ordered_page = [listings_by_id[pk] for pk in page_ids if pk in listings_by_id]
 
         serializer = FixedPriceListingSerializer(ordered_page, many=True, context={'request': request})
-        if page is not None:
-            return self.get_paginated_response(serializer.data)
-        return Response(serializer.data)
+        if page is None:
+            return Response(serializer.data)
+        response = self.get_paginated_response(serializer.data)
+        # The home page arranges itself by these: the categories row puts the
+        # person's own first, and someone with no interests yet is asked.
+        top = self._top_root_category_ids(request.user)
+        response.data['personalized'] = bool(top)
+        response.data['top_category_ids'] = top
+        return response
+
+    def _top_root_category_ids(self, user):
+        if not getattr(user, 'is_authenticated', False):
+            return []
+        rows = (UserCategoryAffinity.objects.filter(user=user, score__gt=0)
+                .order_by('-score').values_list('category_id', 'category__parent_id')[:20])
+        out = []
+        for category_id, parent_id in rows:
+            root = parent_id or category_id
+            if root not in out:
+                out.append(root)
+        return out[:8]
+
+    @action(detail=True, methods=['post'], permission_classes=[IsAuthenticated])
+    def viewed(self, request, pk=None):
+        """The app says a product page was opened. Feeds «شاهدتها مؤخراً» and
+        counts as interest in its category — once an hour per item, so
+        scrolling back and forth over one product does not inflate it."""
+        listing = get_object_or_404(FixedPriceListing.objects.select_related('item__category'), pk=pk)
+        item = listing.item
+        if item.owner_id == request.user.id:
+            return Response({'success': True})
+        ListingView.objects.update_or_create(
+            user=request.user, item=item, defaults={'viewed_at': timezone.now()})
+        try:
+            fresh = cache.add(f'view_interest:{request.user.id}:{item.id}', 1, 3600)
+        except Exception:
+            fresh = True
+        if fresh:
+            record_interest(request.user, item.category, weight=1)
+        return Response({'success': True})
+
+    @action(detail=False, methods=['get'], permission_classes=[IsAuthenticated])
+    def recently_viewed(self, request):
+        """«شاهدتها مؤخراً»: the last 20 opened that can still be bought."""
+        item_ids = list(
+            ListingView.objects.filter(user=request.user)
+            .order_by('-viewed_at').values_list('item_id', flat=True)[:40])
+        by_item = {l.item_id: l for l in self.get_queryset().filter(
+            item_id__in=item_ids, item__status='active')}
+        ordered = [by_item[i] for i in item_ids if i in by_item][:20]
+        return Response(FixedPriceListingSerializer(
+            ordered, many=True, context={'request': request}).data)
+
+    @action(detail=False, methods=['get'], permission_classes=[AllowAny])
+    def deals(self, request):
+        """«صفقات اليوم» from the whole catalogue: the platform's daily picks,
+        then the deepest discounts. Empty when there are none — the home page
+        hides the strip rather than dress ordinary items up as deals."""
+        queryset = (self.get_queryset()
+                    .filter(item__status='active')
+                    .filter(Q(item__is_daily_deal=True) | Q(original_price__gt=F('price')))
+                    .annotate(_cut=ExpressionWrapper(
+                        (F('original_price') - F('price')) / F('original_price'),
+                        output_field=DecimalField()))
+                    .order_by('-item__is_daily_deal', F('_cut').desc(nulls_last=True), '-created_at'))
+        page = self.paginate_queryset(queryset)
+        data = FixedPriceListingSerializer(page, many=True, context={'request': request}).data
+        return self.get_paginated_response(data)
+
+    def list(self, request, *args, **kwargs):
+        response = super().list(request, *args, **kwargs)
+        self._record_search_interest(request, response)
+        return response
+
+    def _record_search_interest(self, request, response):
+        """A search is interest too: the categories of its first results,
+        once per user and query a day."""
+        query = (request.query_params.get('search') or '').strip().lower()
+        if not query or not request.user.is_authenticated or request.query_params.get('page', '1') != '1':
+            return
+        try:
+            if not cache.add(f'search_interest:{request.user.id}:{query[:60]}', 1, 86400):
+                return
+        except Exception:
+            return
+        results = (response.data or {}).get('results') or []
+        ids = [row.get('id') for row in results[:5] if isinstance(row, dict)]
+        seen = set()
+        for listing in FixedPriceListing.objects.filter(pk__in=ids).select_related('item__category'):
+            category = listing.item.category
+            if category is not None and category.pk not in seen:
+                seen.add(category.pk)
+                record_interest(request.user, category, weight=1)
 
     @action(detail=False, methods=['get'], permission_classes=[IsAuthenticated])
     def favorites(self, request):
@@ -1274,13 +1464,17 @@ class FixedPriceListingViewSet(SafeRankingCacheMixin, viewsets.ReadOnlyModelView
             return self.get_paginated_response(serializer.data)
         return Response(serializer.data)
 
+    RECOMMENDED_CANDIDATES = 600
+
     def _recommended_listing_ids(self, user):
-        """Full ranked pool of listing pks for this user (affinity-matched
-        first, then popular fallback), cached as plain ids — cheap to store
-        and cheap to slice per page, so pagination never re-runs the ranking."""
-        # الضيف: لا `id` يُبنى عليه مفتاح، ولا تفضيلات تُقرأ. ومفتاح واحد
-        # مشترك لكل الزوّار لا مفتاح لكل زائر — فالقائمة التي يرونها واحدة
-        # (الأكثر رواجاً)، فتُحسب مرّة وتُخدَم للجميع.
+        """Full ranked pool of listing pks for this user, cached as plain ids
+        so pagination never re-runs the ranking. Scored by
+        services.home_ranking: interest, governorate, weighted rating and
+        freshness, then spread so one store or one category cannot fill it.
+        Their own items, what they already reserved, and what is reserved
+        right now are left out."""
+        from .services.home_ranking import Candidate, diversify, rank
+
         authenticated = bool(getattr(user, 'is_authenticated', False))
         cache_key = ('recommended_listing_ids:%s' % user.id if authenticated
                      else 'recommended_listing_ids:anon')
@@ -1288,31 +1482,42 @@ class FixedPriceListingViewSet(SafeRankingCacheMixin, viewsets.ReadOnlyModelView
         if cached is not None:
             return cached
 
-        top_category_ids = list(
-            UserCategoryAffinity.objects.filter(user=user, score__gt=0)
-            .order_by('-score').values_list('category_id', flat=True)[:self.RECOMMENDED_TOP_CATEGORIES]
-        ) if authenticated else []
+        affinity, governorate = {}, ''
+        base_qs = self.get_queryset().filter(item__status='active')
+        if authenticated:
+            affinity = dict(UserCategoryAffinity.objects.filter(user=user, score__gt=0)
+                            .values_list('category_id', 'score'))
+            governorate = (Location.objects.filter(user=user, is_active=True)
+                           .order_by('-is_primary', '-created_at')
+                           .values_list('state', flat=True).first()) or ''
+            base_qs = (base_qs.exclude(item__owner=user)
+                       .exclude(item__reservations__buyer=user))
 
-        base_qs = self.get_queryset()
-        ordered_ids = []
-        if top_category_ids:
-            rank_by_category = {cat_id: i for i, cat_id in enumerate(top_category_ids)}
-            pool = list(
-                base_qs.filter(item__category_id__in=top_category_ids)
-                .order_by('-item__rating', '-item__sold_count')
-                .values_list('pk', 'item__category_id')[:self.RECOMMENDED_POOL_SIZE]
-            )
-            pool.sort(key=lambda row: rank_by_category.get(row[1], len(rank_by_category)))
-            ordered_ids = [pk for pk, _category_id in pool]
+        fields = ('pk', 'item__category_id', 'item__category__parent_id', 'item__owner_id',
+                  'item__rating', 'n_reviews', 'created_at', 'item__current_location__state')
+        annotated = base_qs.annotate(n_reviews=Count('item__product_reviews', distinct=True))
+        rows = {}
+        # The person's own categories, then the newest of everything: a new
+        # item from a category they never opened still has a way in.
+        if affinity:
+            interested = set(affinity) | set(
+                Category.objects.filter(parent_id__in=affinity).values_list('pk', flat=True))
+            for row in (annotated.filter(Q(item__category_id__in=interested)
+                                         | Q(item__category__parent_id__in=interested))
+                        .order_by('-created_at').values_list(*fields)[:self.RECOMMENDED_CANDIDATES // 2]):
+                rows[row[0]] = row
+        for row in annotated.order_by('-created_at').values_list(*fields)[:self.RECOMMENDED_CANDIDATES]:
+            rows.setdefault(row[0], row)
 
-        if len(ordered_ids) < self.RECOMMENDED_POOL_SIZE:
-            remaining = self.RECOMMENDED_POOL_SIZE - len(ordered_ids)
-            fallback_ids = list(
-                base_qs.exclude(pk__in=ordered_ids)
-                .order_by('-item__rating', '-item__sold_count')
-                .values_list('pk', flat=True)[:remaining]
-            )
-            ordered_ids += fallback_ids
+        candidates = [
+            Candidate(pk=pk, category_id=cat, parent_category_id=parent, owner_id=owner,
+                      rating=float(rating or 0), reviews=n or 0, created_at=created,
+                      governorate=state or '')
+            for pk, cat, parent, owner, rating, n, created, state in rows.values()
+        ]
+        ranked = diversify(rank(candidates, affinity=affinity, governorate=governorate,
+                                now=timezone.now()))
+        ordered_ids = [c.pk for c in ranked][:self.RECOMMENDED_POOL_SIZE]
 
         self._cache_set(cache_key, ordered_ids, self.RECOMMENDED_CACHE_TTL)
         return ordered_ids
@@ -7499,6 +7704,8 @@ class ChatViewSet(viewsets.ModelViewSet):
                 sync_message_to_firestore(message)
 
             sync_chat_to_firestore(chat)
+            if created:
+                record_interest(request.user, item.category, weight=2)
 
             status_code = status.HTTP_201_CREATED if created else status.HTTP_200_OK
             return Response({
@@ -7808,6 +8015,7 @@ class ChatViewSet(viewsets.ModelViewSet):
                 offer_variant=variant if chat.item.options else None,
                 offer_status='pending'
             )
+            record_interest(request.user, chat.item.category, weight=2)
 
             # Push into the live WebSocket group so a connected seller sees
             # the offer bubble immediately (same as send_message)
@@ -9066,6 +9274,11 @@ class UserStoreViewSet(viewsets.ModelViewSet):
 
         # bool('false') is True: a form-encoded "false" opened the store.
         is_active = str(is_active).strip().lower() in ('1', 'true', 'yes', 'on')
+        if is_active and store.suspended_by_admin:
+            return Response({
+                'success': False,
+                'message': 'أوقفت إدارة المنصة متجرك — تواصل مع الدعم لإعادة فتحه',
+            }, status=status.HTTP_403_FORBIDDEN)
         try:
             if is_active:
                 store.is_active = True

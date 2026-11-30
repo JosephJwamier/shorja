@@ -84,6 +84,12 @@ class FixedPriceListingFilter(filters.FilterSet):
     is_daily_deal = filters.BooleanFilter(field_name='item__is_daily_deal')
     city = filters.CharFilter(field_name='item__current_location__city', lookup_expr='icontains')
     has_discount = filters.BooleanFilter(method='filter_has_discount')
+    # «في محافظتك»: items sitting in the viewer's own governorate (their
+    # primary address). Delivery within one governorate is cheaper and
+    # faster. Without a signed-in viewer or an address it filters nothing out
+    # and nothing in — an empty list, which the home page hides.
+    near_me = filters.BooleanFilter(method='filter_near_me')
+    exclude_mine = filters.BooleanFilter(method='filter_exclude_mine')
 
     class Meta:
         model = FixedPriceListing
@@ -93,6 +99,26 @@ class FixedPriceListingFilter(filters.FilterSet):
         from django.db.models import F
         if value:
             return queryset.filter(original_price__isnull=False, price__lt=F('original_price'))
+        return queryset
+
+    def filter_near_me(self, queryset, name, value):
+        if not value:
+            return queryset
+        user = getattr(self.request, 'user', None)
+        if not getattr(user, 'is_authenticated', False):
+            return queryset.none()
+        from .models import Location
+        state = (Location.objects.filter(user=user, is_active=True)
+                 .order_by('-is_primary', '-created_at')
+                 .values_list('state', flat=True).first())
+        if not state:
+            return queryset.none()
+        return queryset.filter(item__current_location__state=state, item__status='active')
+
+    def filter_exclude_mine(self, queryset, name, value):
+        user = getattr(self.request, 'user', None)
+        if value and getattr(user, 'is_authenticated', False):
+            return queryset.exclude(item__owner=user)
         return queryset
 
 
