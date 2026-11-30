@@ -495,8 +495,31 @@ class LiveSessionConsumer(AsyncWebsocketConsumer):
                 self.room_group_name,
                 {'type': 'live_event', 'event': 'viewer_count', 'data': {'current_viewer_count': viewer_count}}
             )
+            if await self.should_announce_join():
+                await self.channel_layer.group_send(
+                    self.room_group_name,
+                    {'type': 'live_event', 'event': 'viewer_joined',
+                     'data': {'user_id': self.user.id, 'username': self.user.username}}
+                )
 
         logger.info(f"User {getattr(self.user, 'username', 'anonymous')} connected to live session {self.session_id}")
+
+    # A busy stream would be a wall of «انضم» lines: one notice every few
+    # seconds for the room, and one per viewer per stretch, so a flaky
+    # connection rejoining does not announce itself again and again.
+    JOIN_NOTICE_ROOM_EVERY_SECONDS = 3
+    JOIN_NOTICE_USER_EVERY_SECONDS = 15 * 60
+
+    @database_sync_to_async
+    def should_announce_join(self):
+        from django.core.cache import cache
+        if not getattr(self.user, 'is_authenticated', False):
+            return False
+        if not cache.add(f'live-join-user:{self.session_id}:{self.user.id}', 1,
+                         self.JOIN_NOTICE_USER_EVERY_SECONDS):
+            return False
+        return cache.add(f'live-join-room:{self.session_id}', 1,
+                         self.JOIN_NOTICE_ROOM_EVERY_SECONDS)
 
     async def disconnect(self, close_code):
         """Handle WebSocket disconnection"""
@@ -630,7 +653,6 @@ class LiveSessionConsumer(AsyncWebsocketConsumer):
 
 from channels.layers import get_channel_layer
 from asgiref.sync import async_to_sync
-from datetime import datetime
 
 
 def send_websocket_notification(user_id, notification_type, title, message, data=None):
@@ -648,7 +670,8 @@ def send_websocket_notification(user_id, notification_type, title, message, data
                 'title': title,
                 'message': message,
                 'data': data or {},
-                'timestamp': datetime.now().isoformat()
+                # With its zone, like every other time the server sends.
+                'timestamp': timezone.now().isoformat()
             }
         )
         logger.info(f"Sent notification to user {user_id}")

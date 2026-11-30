@@ -460,3 +460,442 @@ def test_the_owner_is_pushed_about_a_representative_reservation(w):
     with patch('core.notifications.notify_push') as push:
         send_reservation_created_notification(r.id, w.seller.id)
     assert any(c.args[0].pk == w.seller.pk for c in push.call_args_list)
+
+
+# ---- coupons: a set number, for verified numbers only
+
+def a_store_coupon(w, **kw):
+    from core.models import StoreCoupon, UserStore
+    st = UserStore.objects.filter(user=w.seller).first() or UserStore.objects.create(
+        user=w.seller, name='s', is_active=True)
+    return st, StoreCoupon.objects.create(store=st, code=kw.pop('code', 'C'), amount=D(1000), **kw)
+
+
+def collect(u, st, c):
+    from core.tests.test_money_faults import api
+    return api(u).post(f'/api/stores/{st.id}/coupons/{c.id}/collect/')
+
+
+def verified(*users):
+    from core.models import User
+    for u in users:
+        u.phone_verified = True
+        User.objects.filter(pk=u.pk).update(phone_verified=True)
+
+
+def test_an_unverified_number_cannot_collect_or_use_a_coupon(w):
+    from core.models import CouponCollection
+    from core.tests.test_money_faults import api
+    st, c = a_store_coupon(w)
+    x = collect(w.buyer, st, c)
+    assert x.status_code == 400 and x.data['code'] == 'phone_unverified'
+    # collected before the rule: still not usable
+    cc = CouponCollection.objects.create(coupon=c, user=w.buyer)
+    x = api(w.buyer).post('/api/reservations/create_reservation/', {
+        'item_id': w.item.id, 'quantity': 1, 'delivery_location_id': w.loc.id,
+        'coupon_collection_id': cc.id}, format='json')
+    assert x.status_code == 400 and x.data['code'] == 'phone_unverified'
+
+
+def test_a_limited_coupon_runs_out_and_each_person_gets_one(w):
+    st, c = a_store_coupon(w, max_uses=1)
+    verified(w.buyer, w.buyer2)
+    assert collect(w.buyer, st, c).status_code == 200
+    assert collect(w.buyer, st, c).status_code == 200  # again: still the one
+    assert c.collections.count() == 1
+    x = collect(w.buyer2, st, c)
+    assert x.status_code == 400 and x.data['code'] == 'coupon_exhausted'
+
+
+def test_a_second_coupon_from_the_same_store_is_still_collectable(w):
+    st, first = a_store_coupon(w, code='A')
+    _, second = a_store_coupon(w, code='B')
+    verified(w.buyer)
+    assert collect(w.buyer, st, first).status_code == 200
+    assert collect(w.buyer, st, second).status_code == 200
+
+
+def test_reward_coupons_are_counted_and_the_store_cannot_change_the_count(w):
+    from core.models import UserStore
+    from core.services.store_badges import REWARD_COUPON, grant_reward_coupon
+    from core.tests.test_money_faults import api
+    st = UserStore.objects.create(user=w.seller, name='s', is_active=True)
+    c = grant_reward_coupon(st)
+    assert c.platform_funded and c.max_uses == REWARD_COUPON['max_uses']
+    x = api(w.seller).patch(f'/api/stores/{st.id}/coupons/{c.id}/', {'max_uses': 100000}, format='json')
+    assert x.status_code == 403 and x.data['code'] == 'platform_coupon'
+    x = api(w.seller).patch(f'/api/stores/{st.id}/coupons/{c.id}/', {'platform_funded': False}, format='json')
+    c.refresh_from_db()
+    assert c.platform_funded
+
+
+def test_a_store_sets_its_own_count_or_none(w):
+    from core.models import UserStore
+    from core.tests.test_money_faults import api
+    st = UserStore.objects.create(user=w.seller, name='s', is_active=True)
+    x = api(w.seller).post(f'/api/stores/{st.id}/coupons/', {'code': 'M', 'amount': '1000', 'max_uses': 20}, format='json')
+    assert x.status_code == 201 and x.data['data']['max_uses'] == 20 and x.data['data']['remaining'] == 20
+    x = api(w.seller).post(f'/api/stores/{st.id}/coupons/', {'code': 'N', 'amount': '1000'}, format='json')
+    assert x.status_code == 201 and x.data['data']['max_uses'] is None
+
+
+def test_the_coupon_says_why_it_cannot_be_collected_before_the_tap(w):
+    from core.tests.test_money_faults import api
+    st, c = a_store_coupon(w, max_uses=1)
+    seen = lambda u: api(u).get(f'/api/stores/{st.id}/coupons/').data['data']
+    assert seen(w.buyer)[0]['collect_blocker'] == 'phone_unverified'
+    verified(w.buyer, w.buyer2)
+    assert seen(w.buyer)[0]['collect_blocker'] is None
+    assert collect(w.buyer, st, c).status_code == 200
+    assert seen(w.buyer)[0]['collect_blocker'] is None      # theirs already
+    assert seen(w.buyer2) == []                             # none left for others
+
+
+# ---- the dashboard tells the platform's money from the representatives'
+
+def test_the_dashboard_splits_platform_income_from_rep_commissions(w):
+    from core.models import Transaction
+    from core.services.analytics import _compute_dashboard_data
+    from core.services.commission import platform_account
+    from core.wallet_utils import credit_earnings
+    platform = platform_account()
+    credit_earnings(platform, D(3000), 'commission')
+    credit_earnings(w.rep, D(500), 'commission')
+    Transaction.objects.create(user=platform, transaction_type='coupon_subsidy', amount=D(1000), status='completed')
+    data = _compute_dashboard_data()
+    assert data['commissions']['total'] == D(500)
+    assert data['platform_income']['commission'] == D(3000)
+    assert data['platform_income']['net'] == D(2000)
+
+
+def test_the_platform_going_below_zero_is_not_an_anomaly(w):
+    from core.models import Wallet
+    from core.services.analytics import _wallet_anomaly_count
+    from core.services.commission import platform_account
+    from core.models import get_or_create_wallet
+    Wallet.objects.filter(pk=get_or_create_wallet(platform_account()).pk).update(balance=D(-5000))
+    assert _wallet_anomaly_count() == 0
+    Wallet.objects.filter(pk=get_or_create_wallet(w.seller).pk).update(balance=D(-1))
+    assert _wallet_anomaly_count() == 1
+
+
+# ---- a seller's block keeps the buyer out of new orders and bids
+
+def blocked_by_seller(w):
+    from core.models import UserBlock
+    UserBlock.objects.create(blocker=w.seller, blocked=w.buyer)
+
+
+def test_a_blocked_buyer_cannot_order_from_the_store(w):
+    from core.tests.test_money_faults import api
+    blocked_by_seller(w)
+    x = api(w.buyer).post('/api/reservations/create_reservation/', {
+        'item_id': w.item.id, 'quantity': 1, 'delivery_location_id': w.loc.id}, format='json')
+    assert x.status_code == 403 and x.data['message'] == 'هذا المنتج غير متاح لك'
+    # someone else still can
+    x = api(w.buyer2).post('/api/reservations/create_reservation/', {
+        'item_id': w.item.id, 'quantity': 1}, format='json')
+    assert x.status_code == 201, x.data
+
+
+def test_a_blocked_buyer_cannot_bid(w):
+    from core.tests.test_seventh_audit import auc, bid
+    a = auc(w)
+    blocked_by_seller(w)
+    assert bid(w.buyer, a, 2000) == 403
+    assert bid(w.buyer2, a, 2000) == 201
+
+
+def test_the_buyer_blocking_the_seller_does_not_stop_them_buying(w):
+    from core.models import UserBlock
+    from core.tests.test_money_faults import api
+    UserBlock.objects.create(blocker=w.buyer, blocked=w.seller)
+    x = api(w.buyer).post('/api/reservations/create_reservation/', {
+        'item_id': w.item.id, 'quantity': 1, 'delivery_location_id': w.loc.id}, format='json')
+    assert x.status_code == 201, x.data
+
+
+def test_an_order_from_before_the_block_carries_on(w):
+    from django.db import transaction
+    from core.wallet_utils import complete_reservation
+    r = res(w)
+    blocked_by_seller(w)
+    with transaction.atomic():
+        complete_reservation(r, 'full')
+    r.refresh_from_db()
+    assert r.status == 'completed'
+
+
+# ---- the platform's coupon: a fixed sum, the admin's alone
+
+def test_the_store_cannot_touch_a_platform_coupon(w):
+    from core.models import UserStore
+    from core.services.store_badges import grant_reward_coupon
+    from core.tests.test_money_faults import api
+    st = UserStore.objects.create(user=w.seller, name='s', is_active=True)
+    c = grant_reward_coupon(st)
+    url = f'/api/stores/{st.id}/coupons/{c.id}/'
+    assert api(w.seller).patch(url, {'amount': '700000'}, format='json').status_code == 403
+    assert api(w.seller).delete(url).status_code == 403
+    c.refresh_from_db()
+    assert c.amount == D(5000) and c.is_active
+
+
+def test_a_platform_coupon_takes_off_its_whole_sum(w):
+    from core.models import CouponCollection, UserStore
+    from core.services.store_badges import grant_reward_coupon
+    from core.tests.test_money_faults import P, api
+    st = UserStore.objects.create(user=w.seller, name='s', is_active=True)
+    c = grant_reward_coupon(st)
+    verified(w.buyer)
+    cc = CouponCollection.objects.create(coupon=c, user=w.buyer)
+    x = api(w.buyer).post('/api/reservations/create_reservation/', {
+        'item_id': w.item.id, 'quantity': 1, 'delivery_location_id': w.loc.id,
+        'coupon_collection_id': cc.id}, format='json')
+    assert x.status_code == 201, x.data
+    r = Reservation.objects.get(pk=x.data['data']['id'])
+    assert (r.coupon_discount, r.total_price) == (D(5000), P - D(5000))
+
+
+def test_a_platform_coupon_needs_a_minimum_above_its_sum(w):
+    from django.core.exceptions import ValidationError
+    from core.models import StoreCoupon, UserStore
+    st = UserStore.objects.create(user=w.seller, name='s', is_active=True)
+    c = StoreCoupon(store=st, code='P', amount=D(5000), min_order_amount=D(5000), platform_funded=True)
+    with pytest.raises(ValidationError):
+        c.full_clean()
+
+
+# ---- representative requests
+
+def rep_request(w, who):
+    from core.tests.test_money_faults import api
+    return api(who).post('/api/representatives/create_request/', {
+        'item_id': w.item.id, 'commission_percentage': '5'}, format='json')
+
+
+def test_a_blocked_person_cannot_ask_to_represent(w):
+    from core.models import UserBlock
+    UserBlock.objects.create(blocker=w.seller, blocked=w.rep)
+    x = rep_request(w, w.rep)
+    assert x.status_code == 400 and 'غير متاح لك' in str(x.data)
+
+
+def test_no_second_link_for_the_same_item(w):
+    from core.models import Representative
+    Representative.objects.create(item=w.item, owner=w.seller, representative=w.rep,
+                                  commission_percentage=5, status='accepted')
+    x = rep_request(w, w.rep)
+    assert x.status_code == 400 and 'مندوب لهذا المنتج بالفعل' in str(x.data)
+
+
+# ---- one coupon per phone number, not per account
+
+def test_a_number_moved_to_another_account_cannot_collect_again(w):
+    from core.models import User
+    st, c = a_store_coupon(w)
+    User.objects.filter(pk=w.buyer.pk).update(phone='+9647801111111', phone_verified=True)
+    w.buyer.refresh_from_db()
+    assert collect(w.buyer, st, c).status_code == 200
+    # the first account lets the number go, the second verifies it
+    User.objects.filter(pk=w.buyer.pk).update(phone='+9647802222222', phone_verified=False)
+    User.objects.filter(pk=w.buyer2.pk).update(phone='+9647801111111', phone_verified=True)
+    w.buyer2.refresh_from_db()
+    x = collect(w.buyer2, st, c)
+    assert x.status_code == 400 and x.data['code'] == 'coupon_taken_by_number'
+    assert c.collections.count() == 1
+
+
+# ---- a spent reward coupon does not hold the next one back
+
+def test_a_used_up_reward_coupon_lets_a_new_one_be_granted(w):
+    from core.models import CouponCollection, StoreCoupon, UserStore
+    from core.services.store_badges import grant_reward_coupon
+    st = UserStore.objects.create(user=w.seller, name='s', is_active=True)
+    first = grant_reward_coupon(st)
+    assert grant_reward_coupon(st) is None          # not two at once
+    StoreCoupon.objects.filter(pk=first.pk).update(max_uses=1)
+    CouponCollection.objects.create(coupon=first, user=w.buyer)
+    assert grant_reward_coupon(st) is not None      # the first is spent
+
+
+# ---- the seller hears of the first bid, then at most every half hour
+
+def test_the_seller_is_not_pushed_on_every_bid(w):
+    from django.core.cache import cache
+    from core.tests.test_seventh_audit import auc, bid
+    cache.clear()
+    a = auc(w)
+    with patch('core.notifications.notify_push') as push:
+        bid(w.buyer, a, 2000)
+        bid(w.buyer2, a, 3000)
+        bid(w.buyer, a, 4000)
+    to_seller = [c for c in push.call_args_list if c.args[0].pk == w.seller.pk]
+    assert len(to_seller) == 1
+    outbid = [c for c in push.call_args_list if c.kwargs['data']['type'] == 'outbid']
+    assert len(outbid) == 2                          # every overtaken bidder still hears
+
+
+# ---- a new dispute or report reaches the people who must act
+
+def test_opening_a_dispute_tells_the_seller_and_the_reviewers(w):
+    from django.db import transaction
+    from core.models import User
+    from core.tests.test_money_faults import api
+    from core.wallet_utils import complete_reservation
+    boss = User.objects.create_superuser(username='boss', password='x', email='b@example.com')
+    r = res(w)
+    with transaction.atomic():
+        complete_reservation(r, 'full')
+    with patch('core.notifications.notify_push') as push, \
+            patch('django.db.transaction.on_commit', side_effect=lambda f: f()):
+        x = api(w.buyer).post('/api/disputes/create_dispute/', {
+            'item_id': w.item.id, 'reservation_id': r.id, 'title': 't', 'description': 'd'}, format='json')
+    assert x.status_code == 201, x.data
+    told = {c.args[0].pk for c in push.call_args_list}
+    assert w.seller.pk in told and boss.pk in told
+
+
+def test_a_new_report_tells_the_reviewers(w):
+    from core.models import Report, User
+    from core.tests.test_money_faults import api
+    boss = User.objects.create_superuser(username='boss2', password='x', email='c@example.com')
+    with patch('core.notifications.notify_push') as push:
+        x = api(w.buyer).post('/api/reports/create_report/', {
+            'target_type': 'item', 'target_id': w.item.id, 'reason': Report.REASON_CHOICES[0][0]}, format='json')
+    assert x.status_code == 201, x.data
+    assert boss.pk in {c.args[0].pk for c in push.call_args_list}
+
+
+def test_the_sidebar_counts_what_waits(w):
+    from core.admin_site import open_disputes, pending_reports
+    from core.models import Dispute, Report
+    assert open_disputes(None) == '' and pending_reports(None) == ''
+    Dispute.objects.create(item=w.item, complainant=w.buyer, defendant=w.seller, title='t', description='d', status='open')
+    Report.objects.create(reporter=w.buyer, reported_item=w.item, reason=Report.REASON_CHOICES[0][0])
+    assert open_disputes(None) == '1' and pending_reports(None) == '1'
+
+
+# ---- a full refund by decision gives the coupon back
+
+def test_a_refund_decision_returns_the_coupon(w):
+    from django.db import transaction
+    from core.models import CouponCollection, Dispute
+    from core.services.disputes import resolve_dispute
+    from core.wallet_utils import complete_reservation
+    st, c = a_store_coupon(w)
+    cc = CouponCollection.objects.create(coupon=c, user=w.buyer)
+    r = res(w, applied_coupon=cc, coupon_discount=D(1000))
+    with transaction.atomic():
+        complete_reservation(r, 'full')
+    d = Dispute.objects.create(item=w.item, reservation=r, complainant=w.buyer, defendant=w.seller,
+                               title='t', description='d', status='open')
+    Reservation.objects.filter(pk=r.pk).update(status='disputed')
+    resolve_dispute(d, resolution_action='refund_buyer')
+    r.refresh_from_db()
+    assert r.status == 'refunded' and r.applied_coupon_id is None
+
+
+# ---- staff see and do what their permissions say, as in the admin console
+
+def plain_staff(name='mod'):
+    from core.models import User
+    return User.objects.create_user(username=name, password='x', is_staff=True)
+
+
+def test_staff_without_permission_see_only_their_own(w):
+    from core.tests.test_money_faults import api
+    r = res(w)
+    mod = plain_staff()
+    assert api(mod).get(f'/api/reservations/{r.id}/').status_code == 404
+    owner = api(mod).get(f'/api/items/{w.item.id}/').data['owner']
+    assert 'phone' not in owner and 'email' not in owner
+
+
+def test_staff_with_the_permission_see_all(w):
+    from core.tests.staff_perms import grant
+    from core.tests.test_money_faults import api
+    r = res(w)
+    ops = grant(plain_staff('ops'), 'view_reservation')
+    assert api(ops).get(f'/api/reservations/{r.id}/').status_code == 200
+
+
+def test_only_finance_approves_a_withdrawal(w):
+    from core.models import User, WithdrawalRequest
+    from core.tests.staff_perms import grant
+    from core.tests.test_money_faults import api
+    from core.models import get_or_create_wallet
+    User.objects.filter(pk=w.buyer.pk).update(phone='+9647801234567', phone_verified=True)
+    wallet = get_or_create_wallet(w.buyer)
+    wallet.hold(D(5000))
+    wd = WithdrawalRequest.objects.create(user=w.buyer, amount=D(5000), card_last4='0123', status='pending')
+    mod = plain_staff()
+    assert api(mod).post(f'/api/admin/withdrawals/{wd.id}/approve/').status_code == 403
+    wd.refresh_from_db()
+    assert wd.status == 'pending'
+    fin = grant(plain_staff('fin'), 'change_withdrawalrequest', 'view_withdrawalrequest')
+    assert api(fin).post(f'/api/admin/withdrawals/{wd.id}/approve/').status_code == 200
+
+
+def test_only_dispute_staff_resolve_a_dispute(w):
+    from core.models import Dispute
+    from core.tests.test_money_faults import api
+    d = Dispute.objects.create(item=w.item, complainant=w.buyer, defendant=w.seller,
+                               title='t', description='d', status='open')
+    x = api(plain_staff()).post(f'/api/disputes/{d.id}/resolve/', {
+        'resolution': 'x', 'resolution_action': 'no_action'}, format='json')
+    assert x.status_code == 403
+    d.refresh_from_db()
+    assert d.status == 'open'
+
+
+# ---- representative notices go out after the commit
+
+def test_a_representative_reservation_queues_its_notices_after_the_commit(w):
+    from core.models import Representative
+    from core.tests.test_money_faults import api
+    a = Representative.objects.create(item=w.item, owner=w.seller, representative=w.rep,
+                                      commission_percentage=5, status='accepted', can_complete_sale=True)
+    queued = []
+    with patch('core.tasks.send_representative_sale_notification.delay', side_effect=lambda *a: queued.append('sale')), \
+            patch('core.tasks.send_reservation_created_notification.delay', side_effect=lambda *a: queued.append('owner')), \
+            patch('django.db.transaction.on_commit', side_effect=lambda f: queued.append('commit') or f()):
+        x = api(w.buyer).post(f'/api/representatives/{a.id}/create_reservation_for_buyer/', {
+            'item_id': w.item.id, 'quantity': 1}, format='json')
+    assert x.status_code == 201, x.data
+    # each task is queued from an on_commit callback, never straight away
+    assert queued.index('commit') < queued.index('sale')
+
+
+# ---- the demo catalogue never rewrites a live server's products by mistake
+
+def test_the_demo_catalogue_refuses_outside_debug(settings, db):
+    from django.core.management import call_command
+    from django.core.management.base import CommandError
+    settings.DEBUG = False
+    with pytest.raises(CommandError):
+        call_command('seed_demo_catalogue', '--skip-images')
+
+
+# ---- similar listings are cached as ids, never as one viewer's rows
+
+def test_a_sellers_cost_price_is_not_served_to_the_next_viewer(w):
+    from core.models import FixedPriceListing, Item, User
+    from core.tests.test_money_faults import api
+    rival = User.objects.create_user(username='rival', password='x', phone='+9647809999999')
+    theirs = Item.objects.create(owner=rival, current_holder=rival, title='t2', description='d',
+                                 category=w.cat, condition='new', quantity=3, status='active')
+    v = theirs.default_variant
+    v.cost_price = D(1234)
+    v.save(update_fields=['cost_price'])
+    FixedPriceListing.objects.create(item=theirs, price=D(100000), deposit_percentage=10)
+
+    url = f'/api/listings/fixed/{w.lst.id}/similar/'
+    first = api(rival).get(url).data                # the rival opens it first
+    later = api(w.buyer2).get(url).data             # then anyone else
+
+    def variants(rows):
+        return [v for r in rows for v in r['item'].get('variants', [])]
+    assert any('cost_price' in v for v in variants(first))      # the rival sees their own
+    assert not any('cost_price' in v for v in variants(later))   # nobody else does
+    assert all('phone' not in r['item']['owner'] for r in later)

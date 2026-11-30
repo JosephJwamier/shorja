@@ -198,6 +198,7 @@ def test_a_large_coupon_caps_the_deposit_at_the_discounted_total(client):
         store=store, code='BIG', amount=Decimal('8000.00'), min_order_amount=Decimal('0'),
         expires_at=timezone.now() + timedelta(days=1))
     collection = CouponCollection.objects.create(coupon=coupon, user=buyer)
+    buyer.phone_verified = True; buyer.save(update_fields=['phone_verified'])  # coupons need it
 
     client.force_authenticate(user=buyer)
     response = client.post('/api/reservations/create_reservation/', {

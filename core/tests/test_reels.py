@@ -288,14 +288,16 @@ def test_like_requires_authentication(client):
 # ---------------------------------------------------------------------------
 
 @patch('core.aws_utils.delete_object')
-def test_destroy_hard_deletes_reel_and_purges_s3(mock_delete, client):
+def test_destroy_hard_deletes_reel_and_purges_s3(mock_delete, client, django_capture_on_commit_callbacks):
     owner = make_user('destroy_owner')
     store = make_store(owner)
     reel = make_published_reel(store)
     video_key, thumbnail_key = reel.video_key, reel.thumbnail_key
     client.force_authenticate(user=owner)
 
-    response = client.delete(f'/api/reels/{reel.id}/')
+    # The objects go after the commit (services.reels.delete_reel_for_good).
+    with django_capture_on_commit_callbacks(execute=True):
+        response = client.delete(f'/api/reels/{reel.id}/')
 
     assert response.status_code == 200
     assert not Reel.objects.filter(id=reel.id).exists()
@@ -305,7 +307,7 @@ def test_destroy_hard_deletes_reel_and_purges_s3(mock_delete, client):
 
 
 @patch('core.aws_utils.delete_object')
-def test_destroy_keeps_tombstone_when_reel_was_reported(mock_delete, client):
+def test_destroy_keeps_tombstone_when_reel_was_reported(mock_delete, client, django_capture_on_commit_callbacks):
     """A reported reel can't be hard-deleted — Report.reported_reel is
     CASCADE, so the row has to survive or the moderation trail goes with it.
     The media is purged from S3 all the same."""
@@ -316,7 +318,9 @@ def test_destroy_keeps_tombstone_when_reel_was_reported(mock_delete, client):
     report = Report.objects.create(reporter=reporter, reported_reel=reel, reason='inappropriate')
     client.force_authenticate(user=owner)
 
-    response = client.delete(f'/api/reels/{reel.id}/')
+    # The objects go after the commit (services.reels.delete_reel_for_good).
+    with django_capture_on_commit_callbacks(execute=True):
+        response = client.delete(f'/api/reels/{reel.id}/')
 
     assert response.status_code == 200
     assert Report.objects.filter(id=report.id).exists()

@@ -18,7 +18,7 @@ from ..models import Dispute, Reservation
 from ..uploads import validate_image
 from ..wallet_utils import (
     cancel_pending_commission, claw_back_release, delivery_fee_in_pot,
-    refund_to_buyer, release_reservation_payment, undo_sold_count,
+    refund_to_buyer, release_promotions, release_reservation_payment, undo_sold_count,
 )
 
 
@@ -187,6 +187,8 @@ def resolve_dispute(dispute, *, resolution_action, resolution='', admin_notes=''
 
                 reservation.status = 'refunded'
                 reservation.save(update_fields=['status'])
+                # The sale is undone: its coupon is the buyer's again.
+                release_promotions(reservation)
 
         elif resolution_action == 'pay_seller' and reservation:
             if not reservation.payment_released_to_seller:

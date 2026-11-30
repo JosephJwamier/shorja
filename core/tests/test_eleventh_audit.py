@@ -143,6 +143,7 @@ def test_a_paid_order_may_be_handed_over_in_person(w):
 
 
 def test_a_coupon_is_never_the_whole_price(w):
+    w.buyer.phone_verified = True; w.buyer.save(update_fields=['phone_verified'])  # coupons need it
     s = UserStore.objects.create(user=w.seller, name='s', is_active=True)
     cc = CouponCollection.objects.create(coupon=StoreCoupon.objects.create(store=s, code='A', amount=P - 1), user=w.buyer)
     api(w.buyer).post('/api/reservations/create_reservation/', {'item_id': w.item.id, 'quantity': 1, 'delivery_location_id': w.loc.id, 'coupon_collection_id': cc.id}, format='json')

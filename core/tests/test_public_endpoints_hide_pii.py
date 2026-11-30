@@ -25,6 +25,7 @@ from rest_framework.test import APIClient
 from core.models import (
     Category, FixedPriceListing, Item, Location, Reservation, User, UserStore,
 )
+from core.tests.staff_perms import grant
 
 pytestmark = pytest.mark.django_db
 
@@ -180,6 +181,7 @@ def test_another_logged_in_user_is_still_a_stranger(item):
 
 def test_staff_sees_everything(item):
     admin = User.objects.create_user(username='admin', password='x', is_staff=True)
+    grant(admin, 'view_user', 'view_item')
     c = APIClient()
     c.force_authenticate(user=admin)
     r = c.get(f'/api/items/{item.id}/')

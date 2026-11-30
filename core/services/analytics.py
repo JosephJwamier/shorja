@@ -4,12 +4,12 @@ get_dashboard_data() composes them and is the only thing the dashboard
 template/callback calls, cached for CACHE_TTL_SECONDS so opening the admin
 index doesn't re-run a dozen aggregate queries on every request.
 
-Note on "platform commission": the codebase has no platform take-rate —
-release_reservation_payment() pays the seller the full charged amount
-(minus a *representative's* commission when one is involved, which is
-money that goes to that representative, not to bala). So this dashboard
-reports GMV and representative commissions as separate, honest numbers
-instead of a "platform revenue" figure that doesn't exist in the data.
+Money the platform takes: release_reservation_payment() credits the
+platform account its commission on a sale (and on delivery, wholesale and
+installments) as 'commission' / 'installment_fee' rows, and debits it
+'coupon_subsidy' for the reward coupons it grants. Representatives'
+commissions are the same transaction type on their own accounts, so the
+two are told apart by account, never by type.
 """
 from datetime import timedelta
 from decimal import Decimal
@@ -110,11 +110,39 @@ def _live_now_stats():
 
 
 def _representative_commission_stats(now, days=30):
+    """Representatives' only: the platform's commission is the same type."""
+    from .commission import platform_account
     agg = Transaction.objects.filter(
         transaction_type='commission', status='completed',
         created_at__gte=now - timedelta(days=days),
-    ).aggregate(total=Coalesce(Sum('amount'), Decimal('0.00')), count=Count('id'))
+    ).exclude(user=platform_account()).aggregate(
+        total=Coalesce(Sum('amount'), Decimal('0.00')), count=Count('id'))
     return {'total': agg['total'], 'count': agg['count']}
+
+
+def _platform_income_stats(now, days=30):
+    """What the platform took in the window, by kind, less the reward
+    coupons it paid for; and its account's balance now (it may be below
+    zero: the coupons are paid from it)."""
+    from .commission import platform_account
+    platform = platform_account()
+    rows = Transaction.objects.filter(
+        user=platform, status='completed', created_at__gte=now - timedelta(days=days),
+    )
+
+    def total(kind):
+        return rows.filter(transaction_type=kind).aggregate(
+            t=Coalesce(Sum('amount'), Decimal('0.00')))['t']
+    commission, installment_fee, coupons = (
+        total('commission'), total('installment_fee'), total('coupon_subsidy'))
+    wallet = Wallet.objects.filter(user=platform).first()
+    return {
+        'commission': commission,
+        'installment_fee': installment_fee,
+        'coupon_subsidy': coupons,
+        'net': commission + installment_fee - coupons,
+        'balance': wallet.balance if wallet else Decimal('0.00'),
+    }
 
 
 def _active_stores_count():
@@ -124,8 +152,12 @@ def _active_stores_count():
 def _wallet_anomaly_count():
     """Neither case should ever happen — Wallet.debit()/hold() check
     available_balance before moving anything — so any hit here means a bug
-    or direct DB edit worth investigating, not normal operation."""
-    return Wallet.objects.filter(Q(balance__lt=0) | Q(held_balance__gt=F('balance'))).count()
+    or direct DB edit worth investigating, not normal operation. The
+    platform's own account is the one exception: it pays the reward
+    coupons and may go below zero (see _platform_income_stats)."""
+    from .commission import platform_account
+    return Wallet.objects.filter(Q(balance__lt=0) | Q(held_balance__gt=F('balance'))).exclude(
+        user=platform_account()).count()
 
 
 def _fill_daily_series(start_date, days, values_by_date, default=0.0):
@@ -233,6 +265,7 @@ def _compute_dashboard_data():
         'installment_requests': _installment_request_stats(),
         'live_now': _live_now_stats(),
         'commissions': _representative_commission_stats(now),
+        'platform_income': _platform_income_stats(now),
         'active_stores': _active_stores_count(),
         'wallet_anomalies': _wallet_anomaly_count(),
         'registrations_series': registrations_timeseries(),

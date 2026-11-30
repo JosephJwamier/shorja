@@ -18,6 +18,7 @@ from rest_framework.test import APIClient
 
 from core.models import Category, Dispute, Item, Reservation, User, get_or_create_wallet
 from core.services.disputes import DisputeResolutionError, resolve_dispute
+from core.tests.staff_perms import grant
 
 pytestmark = pytest.mark.django_db
 
@@ -217,6 +218,7 @@ def test_partial_refund_after_payout_claws_back_only_the_partial_amount():
 def test_drf_resolve_endpoint_moves_money_and_returns_original_response_shape():
     owner, buyer = make_user('owner11'), make_user('buyer11')
     staff = User.objects.create_user(username='staff11', password='x', is_staff=True)
+    grant(staff, 'view_dispute', 'change_dispute')
     reservation = make_reservation(owner=owner, buyer=buyer, total_price=Decimal('50'),
                                     completed=True, payment_released=False)
     dispute = make_dispute(reservation)
@@ -238,6 +240,7 @@ def test_drf_resolve_endpoint_moves_money_and_returns_original_response_shape():
 def test_drf_resolve_endpoint_surfaces_precondition_failure_as_400():
     owner, buyer = make_user('owner12'), make_user('buyer12')
     staff = User.objects.create_user(username='staff12', password='x', is_staff=True)
+    grant(staff, 'view_dispute', 'change_dispute')
     reservation = make_reservation(owner=owner, buyer=buyer, completed=False)
     dispute = make_dispute(reservation)
 

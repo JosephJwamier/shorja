@@ -99,6 +99,7 @@ def test_one_offer_two_orders(w):
 
 
 def test_one_coupon_two_orders(w):
+    User.objects.filter(pk=w.buyer.pk).update(phone_verified=True)  # coupons need it
     s = UserStore.objects.create(user=w.seller, name='s', is_active=True)
     cc = CouponCollection.objects.create(coupon=StoreCoupon.objects.create(store=s, code='A', amount=5000), user=w.buyer)
     r = race(*[post(w.buyer, '/api/reservations/create_reservation/', {'item_id': w.item.id, 'quantity': 1, 'delivery_location_id': w.loc.id, 'coupon_collection_id': cc.id})] * 4)
@@ -264,6 +265,8 @@ def test_more_double_taps(w, what):
         'rep': ('/api/representatives/create_request/', {'item_id': w.item.id, 'commission_percentage': '5'}, Representative, 1),
         'collect': (f'/api/stores/{s.id}/coupons/{cp.id}/collect/', {}, CouponCollection, 1),
     }[what]
+    if what == 'collect':
+        User.objects.filter(pk=w.buyer.pk).update(phone_verified=True)  # coupons need it
     if what == 'store':
         def f():
             c = api(User.objects.get(pk=w.buyer.pk)); c.raise_request_exception = False

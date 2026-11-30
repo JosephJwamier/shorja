@@ -314,7 +314,9 @@ WITHDRAWALS_MAX_PENDING = int(os.environ.get('WITHDRAWALS_MAX_PENDING', '2'))
 # من رفض الاستلام هذا العدد خلال هذه الأيام يدفع كاملاً قبل الشحن.
 REFUSALS_BEFORE_FULL_PAYMENT = int(os.environ.get('REFUSALS_BEFORE_FULL_PAYMENT', '3'))
 REFUSALS_WINDOW_DAYS = int(os.environ.get('REFUSALS_WINDOW_DAYS', '90'))
-REEL_MAX_VIDEO_BYTES = 100 * 1024 * 1024
+# The one cap on a reel's video size, checked when the presigned upload is
+# asked for and again on the object itself at finalize.
+REEL_MAX_VIDEO_BYTES = int(os.environ.get('REEL_MAX_VIDEO_BYTES', str(100 * 1024 * 1024)))
 REEL_MAX_UPLOADS_PER_DAY = int(os.environ.get('REEL_MAX_UPLOADS_PER_DAY', '30'))
 
 CELERY_BEAT_SCHEDULE = {
@@ -427,6 +429,10 @@ CELERY_BEAT_SCHEDULE = {
     },
 
     # Live Shopping
+    'end-abandoned-live-sessions': {
+        'task': 'core.tasks.end_abandoned_live_sessions',
+        'schedule': crontab(minute='*/1'),
+    },
     'auto-end-stale-live-sessions': {
         'task': 'core.tasks.auto_end_stale_live_sessions',
         'schedule': crontab(minute='*/15'),  # Every 15 minutes
@@ -635,7 +641,10 @@ UNFOLD = {
             {
                 'title': 'النزاعات',
                 'items': [
-                    {'title': 'مركز حل النزاعات', 'icon': 'balance', 'link': reverse_lazy('admin:core_dispute_changelist')},
+                    {'title': 'مركز حل النزاعات', 'icon': 'balance', 'link': reverse_lazy('admin:core_dispute_changelist'),
+                     'badge': 'core.admin_site.open_disputes', 'badge_variant': 'danger'},
+                    {'title': 'البلاغات', 'icon': 'flag', 'link': reverse_lazy('admin:core_report_changelist'),
+                     'badge': 'core.admin_site.pending_reports', 'badge_variant': 'warning'},
                 ],
             },
             {
@@ -735,7 +744,8 @@ UNFOLD = {
                 'items': [
                     {'title': 'المحافظ', 'icon': 'account_balance_wallet', 'link': reverse_lazy('admin:core_wallet_changelist')},
                     {'title': 'طلبات الإيداع', 'icon': 'add_card', 'link': reverse_lazy('admin:core_depositrequest_changelist')},
-                    {'title': 'طلبات السحب', 'icon': 'payments', 'link': reverse_lazy('admin:core_withdrawalrequest_changelist')},
+                    {'title': 'طلبات السحب', 'icon': 'payments', 'link': reverse_lazy('admin:core_withdrawalrequest_changelist'),
+                     'badge': 'core.admin_site.pending_withdrawals', 'badge_variant': 'warning'},
                     {'title': 'عمليات الدفع (البوابة)', 'icon': 'receipt', 'link': reverse_lazy('admin:core_paymentintent_changelist')},
                     {'title': 'الإشعارات', 'icon': 'notifications', 'link': reverse_lazy('admin:core_notification_changelist')},
                 ],
@@ -813,6 +823,9 @@ TURN_SECRET = os.environ.get('TURN_SECRET', '')                      # same valu
 
 # Live Shopping
 LIVE_SESSION_MAX_DURATION_HOURS = int(os.environ.get('LIVE_SESSION_MAX_DURATION_HOURS', '6'))
+# How long a seller's stream may be gone (phone dropped) before the session
+# ends by itself; coming back within it carries on.
+LIVE_PUBLISHER_GRACE_MINUTES = int(os.environ.get('LIVE_PUBLISHER_GRACE_MINUTES', '5'))
 
 # Reels (short vertical video) — Cloudflare R2 object storage.
 # Video/thumbnail bytes never pass through Django: the app PUTs directly to
@@ -889,7 +902,6 @@ REELS_PUBLIC_BASE_URL = (
     or os.environ.get('BUNNYCDN_PULL_ZONE_BASE_URL', '')
 )
 REEL_PRESIGNED_URL_TTL_SECONDS = int(os.environ.get('REEL_PRESIGNED_URL_TTL_SECONDS', '900'))
-REEL_MAX_VIDEO_SIZE_BYTES = int(os.environ.get('REEL_MAX_VIDEO_SIZE_BYTES', str(200 * 1024 * 1024)))  # 200 MB
 REEL_PENDING_UPLOAD_CLEANUP_HOURS = int(os.environ.get('REEL_PENDING_UPLOAD_CLEANUP_HOURS', '2'))
 
 if not DEBUG:

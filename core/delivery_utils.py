@@ -510,5 +510,8 @@ def execute_return_refund(delivery_order):
     cancel_pending_commission(reservation)
     reservation.status = 'refunded'
     reservation.save(update_fields=['status'])
+    # The goods came back and the money with them: the coupon too.
+    from .wallet_utils import release_promotions
+    release_promotions(reservation)
 
     notify_return_refund_released(reservation, refund_amount)

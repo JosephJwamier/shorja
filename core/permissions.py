@@ -1,6 +1,26 @@
 from rest_framework import permissions
 
 
+def staff_may(user, codename):
+    """A staff member whose groups grant core.<codename>, or a superuser.
+    `is_staff` alone opens the admin login, not what is behind it: a
+    content moderator read every order, address and withdrawal through the
+    API while the admin console showed them only reports."""
+    return bool(user and getattr(user, 'is_authenticated', False) and user.is_active
+                and user.is_staff and user.has_perm('core.' + codename))
+
+
+def staff_permission(codename):
+    """A DRF permission class for staff_may(codename)."""
+    class StaffMay(permissions.BasePermission):
+        message = 'ليست لديك صلاحية هذا الإجراء'
+
+        def has_permission(self, request, view):
+            return staff_may(request.user, codename)
+    StaffMay.__name__ = 'StaffMay_%s' % codename
+    return StaffMay
+
+
 class IsOwnerOrReadOnly(permissions.BasePermission):
     """
     Custom permission to only allow owners to edit

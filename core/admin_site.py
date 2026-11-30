@@ -48,6 +48,29 @@ def pending_installment_requests(request):
     return str(count) if count else ''
 
 
+def _count(model_path, **filters):
+    """A sidebar badge: one COUNT, '' for none, and never a broken page."""
+    from django.apps import apps
+    try:
+        count = apps.get_model('core', model_path).objects.filter(**filters).count()
+    except Exception:
+        return ''
+    return str(count) if count else ''
+
+
+def open_disputes(request):
+    """Disputes waiting for a decision: someone's money is held on each."""
+    return _count('Dispute', status__in=('open', 'investigating'))
+
+
+def pending_reports(request):
+    return _count('Report', status__in=('pending', 'reviewing'))
+
+
+def pending_withdrawals(request):
+    return _count('WithdrawalRequest', status='pending')
+
+
 def enrol_on_server(request):
     """What a staff member without an authenticator sees instead of a QR code.
 

@@ -13,6 +13,7 @@ from rest_framework.test import APIClient
 
 from core.models import Category, Item, Report, User, UserStore
 from core.services.moderation import ReportResolutionError, resolve_report
+from core.tests.staff_perms import grant
 
 pytestmark = pytest.mark.django_db
 
@@ -194,6 +195,7 @@ def test_staff_sees_all_reports(client):
     reporter = make_user('vis_reporter_c')
     owner = make_user('vis_owner_c')
     staff = make_user('vis_staff_c', is_staff=True)
+    grant(staff, 'view_report')
     item = make_item(owner)
     Report.objects.create(reporter=reporter, reported_item=item, reason='spam')
 
@@ -249,6 +251,7 @@ def test_resolve_endpoint_archives_reported_item(client):
     reporter = make_user('res_reporter2')
     owner = make_user('res_owner2')
     staff = make_user('res_staff2', is_staff=True)
+    grant(staff, 'view_report', 'change_report')
     item = make_item(owner)
     report = Report.objects.create(reporter=reporter, reported_item=item, reason='counterfeit')
 
@@ -271,6 +274,7 @@ def test_resolve_endpoint_dismiss_takes_no_action(client):
     reporter = make_user('res_reporter3')
     owner = make_user('res_owner3')
     staff = make_user('res_staff3', is_staff=True)
+    grant(staff, 'view_report', 'change_report')
     item = make_item(owner)
     report = Report.objects.create(reporter=reporter, reported_item=item, reason='other')
 

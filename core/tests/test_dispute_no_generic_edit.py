@@ -17,6 +17,7 @@ from django.utils import timezone
 from rest_framework.test import APIClient
 
 from core.models import Category, Dispute, Item, Reservation, User
+from core.tests.staff_perms import grant
 
 pytestmark = pytest.mark.django_db
 
@@ -108,6 +109,7 @@ def test_buyer_can_still_open_a_dispute(buyer, item):
 def test_admin_can_still_resolve(dispute):
     admin = User.objects.create_user(username='dsp_admin', password='pass12345',
                                      is_staff=True)
+    grant(admin, 'view_dispute', 'change_dispute')
 
     response = client_for(admin).post(f'/api/disputes/{dispute.id}/resolve/', {
         'resolution': 'checked, nothing to refund', 'resolution_action': 'no_action',

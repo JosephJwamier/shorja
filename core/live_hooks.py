@@ -134,13 +134,27 @@ class SrsHookView(APIView):
         # _may_play.
         if session.status not in ("scheduled", "live"):
             return Response(DENY)
+        # Back within the grace period: the stream carries on as before.
+        if session.publisher_left_at is not None:
+            LiveSession.objects.filter(pk=session.pk).update(publisher_left_at=None)
+            from .consumers import broadcast_live_event
+            broadcast_live_event(session.id, 'seller_back', {})
         return Response(OK)
 
     def handle_on_unpublish(self, session, token, body):
-        # Informational: the phone dropped or the seller stopped. The
-        # session's own status is driven by the app's end action; here we
-        # only note the time so support can see gaps.
+        # The phone dropped or the seller stopped. Pressing 'end' ends the
+        # session; a dead battery or a crashed app presses nothing, so the
+        # time is kept and a session not back within the grace period is
+        # ended for it (tasks.end_abandoned_live_sessions). Orders stop at
+        # once (LiveSessionViewSet.reserve).
         logger.info("srs on_unpublish %s at %s", session.id, timezone.now().isoformat())
+        if session.status == "live":
+            noted = LiveSession.objects.filter(pk=session.pk, publisher_left_at__isnull=True).update(
+                publisher_left_at=timezone.now())
+            if noted:
+                # The picture froze for everyone watching: say why.
+                from .consumers import broadcast_live_event
+                broadcast_live_event(session.id, 'seller_away', {})
         return Response(OK)
 
     # -- watching --------------------------------------------------------

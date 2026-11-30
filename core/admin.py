@@ -27,6 +27,7 @@ from .models import (
     DeliveryCompany, DeliveryOrder, CashSettlement, DeliveryBatch,
     Wallet, Notification, DepositRequest, WithdrawalRequest,
     Reel, ReelLike, ReelComment, ReelView, SavedReel,
+    ReelCommentLike, ReelNotInterested,
     ItemVariant, PaymentIntent, StoreBadge, DeliveryRate, UserBlock, DisputeReply, DisputeImage,
     InstallmentPlan, InstallmentCollection, InstallmentReversal,
     LiveSessionViewer, LiveSessionBan, LiveSessionModerator, UserCategoryAffinity,
@@ -1083,9 +1084,9 @@ class MessageAdmin(ModelAdmin):
 
 @admin.register(StoreCoupon)
 class StoreCouponAdmin(ModelAdmin):
-    list_display = ('code', 'store', 'amount', 'min_order_amount',
-                    'is_active', 'expires_at', 'created_at')
-    list_filter = ('is_active', 'created_at')
+    list_display = ('code', 'store', 'amount', 'min_order_amount', 'platform_funded',
+                    'max_uses', 'is_active', 'expires_at', 'created_at')
+    list_filter = ('platform_funded', 'is_active', 'created_at')
     search_fields = ('code', 'store__name')
     raw_id_fields = ('store',)
     list_select_related = ('store', 'store__user')
@@ -1113,7 +1114,7 @@ class LiveSessionAdmin(ModelAdmin):
     list_display = ('title', 'store', 'status', 'current_viewer_count', 'likes_count', 'started_at')
     list_filter = ('status',)
     search_fields = ('title', 'store__name')
-    raw_id_fields = ('store',)
+    raw_id_fields = ('store', 'pinned_comment')
     list_select_related = ('store', 'store__user')
     inlines = [LiveSessionItemInline]
     actions = ['stop_selected_sessions']
@@ -1155,7 +1156,7 @@ class ReelAdmin(ModelAdmin):
     list_display = ('id', 'store', 'item', 'status', 'view_count', 'likes_count', 'comments_count', 'created_at')
     list_filter = ('status',)
     search_fields = ('store__name', 'caption')
-    raw_id_fields = ('store', 'item')
+    raw_id_fields = ('store', 'item', 'pinned_comment')
     list_select_related = ('store', 'store__user', 'item')
     readonly_fields = ('video_key', 'thumbnail_key', 'file_size_bytes', 'created_at', 'updated_at', 'published_at')
     actions = ['archive_selected_reels']
@@ -1184,6 +1185,23 @@ class ReelLikeAdmin(ModelAdmin):
 class ReelCommentAdmin(ModelAdmin):
     list_display = ('user', 'reel', 'content', 'created_at')
     search_fields = ('user__username', 'content')
+    raw_id_fields = ('user', 'reel')
+    list_select_related = ('user', 'reel', 'reel__store')
+
+
+@admin.register(ReelCommentLike)
+class ReelCommentLikeAdmin(ModelAdmin):
+    list_display = ('user', 'comment', 'created_at')
+    search_fields = ('user__username', 'comment__content')
+    raw_id_fields = ('user', 'comment')
+    list_select_related = ('user', 'comment')
+
+
+@admin.register(ReelNotInterested)
+class ReelNotInterestedAdmin(ModelAdmin):
+    """«غير مهتم»: للتشخيص («لماذا لا يظهر ريلي لفلان؟») لا للتعديل."""
+    list_display = ('user', 'reel', 'created_at')
+    search_fields = ('user__username',)
     raw_id_fields = ('user', 'reel')
     list_select_related = ('user', 'reel', 'reel__store')
 
@@ -1390,10 +1408,13 @@ class WalletAnomalyFilter(admin.SimpleListFilter):
         ]
 
     def queryset(self, request, queryset):
+        # The platform's account pays the reward coupons and may go below
+        # zero on purpose: not an anomaly.
+        from .services.commission import platform_account
         if self.value() == 'negative':
-            return queryset.filter(balance__lt=0)
+            return queryset.filter(balance__lt=0).exclude(user=platform_account())
         if self.value() == 'overheld':
-            return queryset.filter(held_balance__gt=F('balance'))
+            return queryset.filter(held_balance__gt=F('balance')).exclude(user=platform_account())
         return queryset
 
 
@@ -1422,6 +1443,12 @@ class WalletAdmin(ModelAdmin):
 
     @admin.display(description='')
     def anomaly_badge(self, obj):
+        from .services.commission import platform_account
+        if obj.user_id == platform_account().pk:
+            return format_html(
+                '<span style="background:#1F5FA820;color:#1F5FA8;padding:2px 10px;'
+                'border-radius:999px;font-size:12px;font-weight:600;">حساب المنصة</span>'
+            )
         if obj.balance < 0:
             return format_html(
                 '<span style="background:#AC3A3120;color:#AC3A31;padding:2px 10px;'

@@ -46,9 +46,11 @@ def viewer_of(context):
 
 
 def _is_self_or_staff(viewer, owner_id):
+    """The person themself, or staff allowed to look people up."""
     if viewer is None or not getattr(viewer, 'is_authenticated', False):
         return False
-    return viewer.is_staff or viewer.id == owner_id
+    from .permissions import staff_may
+    return viewer.id == owner_id or staff_may(viewer, 'view_user')
 
 
 def store_badges_of(user):
@@ -585,6 +587,9 @@ class ItemSerializer(serializers.ModelSerializer):
     price = serializers.SerializerMethodField()
     original_price = serializers.SerializerMethodField()
     discount_percentage = serializers.SerializerMethodField()
+    # 'fixed' / 'auction' / null: the app's «منتجاتي» offers the price editor
+    # for a fixed-price item only — on an auction it could only fail.
+    listing_type = serializers.SerializerMethodField()
     total_reviews = serializers.SerializerMethodField()
     representative_info = serializers.SerializerMethodField()
     is_favorited = serializers.SerializerMethodField()
@@ -597,7 +602,7 @@ class ItemSerializer(serializers.ModelSerializer):
             'category', 'category_id', 'condition', 'quantity', 'status',
             'options', 'variants',
             'package_size', 'warranty_days',
-            'price', 'original_price', 'discount_percentage',
+            'price', 'original_price', 'discount_percentage', 'listing_type',
             'rating', 'sold_count', 'total_reviews',
             'is_daily_deal', 'is_favorited',
             'current_location', 'location_history', 'images',
@@ -681,6 +686,13 @@ class ItemSerializer(serializers.ModelSerializer):
         auction_listing = getattr(obj, 'auction_listing', None)
         if auction_listing:
             return auction_listing.current_price
+        return None
+
+    def get_listing_type(self, obj):
+        if getattr(obj, 'fixed_listing', None) is not None:
+            return 'fixed'
+        if getattr(obj, 'auction_listing', None) is not None:
+            return 'auction'
         return None
 
     def get_original_price(self, obj):
@@ -900,12 +912,22 @@ class FixedPriceListingSerializer(serializers.ModelSerializer):
 
     def validate(self, attrs):
         """When a discount reference price is set, the actual price must be lower than it.
-        Falls back to the existing instance values for fields not present in a partial update."""
+        Falls back to the existing instance values for fields not present in a partial update.
+
+        A new price sent without an original price, at or above the stored one,
+        ends that old discount instead of being refused: the seller changed
+        the price, and a reference left from a past discount is not a reason
+        to say no. (The app never sends the original price once the discount
+        is switched off, so every raise used to fail.)"""
+        if ('price' in attrs and 'original_price' not in attrs and self.instance is not None
+                and self.instance.original_price is not None
+                and attrs['price'] >= self.instance.original_price):
+            attrs['original_price'] = None
         price = attrs.get('price', getattr(self.instance, 'price', None))
         original_price = attrs.get('original_price', getattr(self.instance, 'original_price', None))
         if original_price is not None and price is not None and price >= original_price:
             raise serializers.ValidationError({
-                'price': 'Price must be lower than the original price when a discount is set.'
+                'price': 'السعر بعد الخصم يجب أن يكون أقل من السعر قبل الخصم'
             })
         return attrs
 
@@ -1787,16 +1809,21 @@ class RepresentativeCreateSerializer(serializers.Serializer):
             if item.owner == request.user:
                 raise serializers.ValidationError('لا يمكنك أن تكون مندوباً لمنتجك')
 
-            existing = Representative.objects.filter(
-                item=item,
-                representative=request.user,
-                status='pending'
-            ).exists()
+            from .services.blocking import NOT_FOR_YOU, seller_refuses
+            if seller_refuses(item.owner_id, request.user.id):
+                raise serializers.ValidationError(NOT_FOR_YOU)
 
-            if existing:
+            # One link per person and item: a second, at another rate, let
+            # the owner accept twice without noticing.
+            current = Representative.objects.filter(
+                item=item, representative=request.user,
+                status__in=('pending', 'accepted', 'active'),
+            ).values_list('status', flat=True).first()
+            if current == 'pending':
+                raise serializers.ValidationError('لديك طلب قيد الانتظار لهذا المنتج')
+            if current:
                 raise serializers.ValidationError(
-                    'لديك طلب قيد الانتظار لهذا المنتج'
-                )
+                    'أنت مندوب لهذا المنتج بالفعل — لتغيير العمولة اطلب ذلك من صاحبه')
 
             active = Representative.objects.filter(
                 item=item,
@@ -2923,15 +2950,50 @@ class StoreCouponSerializer(serializers.ModelSerializer):
     """Coupon a store offers to customers"""
     is_collected = serializers.SerializerMethodField()
     store_name = serializers.CharField(source='store.name', read_only=True)
+    remaining = serializers.SerializerMethodField()
+    collect_blocker = serializers.SerializerMethodField()
+    max_uses = serializers.IntegerField(required=False, allow_null=True, min_value=1)
 
     class Meta:
         model = StoreCoupon
         fields = [
             'id', 'store', 'store_name', 'code', 'amount', 'min_order_amount',
             'description', 'is_active', 'expires_at', 'created_at',
-            'is_collected',
+            'is_collected', 'max_uses', 'remaining', 'platform_funded',
+            'collect_blocker',
         ]
-        read_only_fields = ['store', 'created_at']
+        # platform_funded is the platform's grant, never the store's to set.
+        read_only_fields = ['store', 'created_at', 'platform_funded']
+
+    def get_remaining(self, obj):
+        return obj.remaining()
+
+    def get_collect_blocker(self, obj):
+        """Why the viewer cannot collect it, before they tap: 'phone_unverified',
+        'exhausted', or None (they can, or already have). The same rules as
+        StoreViewSet.collect_coupon."""
+        request = self.context.get('request')
+        user = getattr(request, 'user', None)
+        if user is None or not user.is_authenticated or self.get_is_collected(obj):
+            return None
+        if not user.phone_verified:
+            return 'phone_unverified'
+        if user.phone and obj.collections.filter(phone=user.phone).exists():
+            return 'taken_by_number'
+        if obj.remaining() == 0:
+            return 'exhausted'
+        return None
+
+    def validate_max_uses(self, value):
+        # A platform coupon's count is the platform's to set.
+        if self.instance is not None and self.instance.platform_funded \
+                and value != self.instance.max_uses:
+            raise serializers.ValidationError('عدد هذا الكوبون تحدّده المنصة')
+        if self.instance is not None and value is not None \
+                and value < self.instance.collections.count():
+            raise serializers.ValidationError(
+                'جمعه %d زبوناً بالفعل — لا يقلّ العدد عن ذلك' % self.instance.collections.count())
+        return value
 
     def get_is_collected(self, obj):
         request = self.context.get('request')
@@ -2963,11 +3025,48 @@ class ReelCardSerializer(serializers.ModelSerializer):
     """Lightweight card for the reels feed and for a store's own reel grid
     (`?store=<id>`) — mirrors LiveSessionCardSerializer's shape."""
     store = PublicUserStoreSerializer(read_only=True)
-    item = ItemListSerializer(read_only=True)
+    item = serializers.SerializerMethodField()
     video_url = serializers.SerializerMethodField()
     thumbnail_url = serializers.SerializerMethodField()
     is_liked_by_me = serializers.SerializerMethodField()
     is_saved_by_me = serializers.SerializerMethodField()
+    # The ➕ on the store's avatar: annotated by ReelViewSet.annotate_viewer_flags.
+    is_following_store = serializers.SerializerMethodField()
+    # One comment under the caption («سارة: كم السعر؟»): the pinned one,
+    # else the most liked. Set by the views that show the feed; null elsewhere.
+    top_comment = serializers.SerializerMethodField()
+
+    def get_is_following_store(self, obj):
+        return bool(getattr(obj, 'is_following_store', False))
+
+    def get_top_comment(self, obj):
+        c = getattr(obj, 'top_comment_obj', None)
+        if c is None:
+            return None
+        return {'username': c.user.username, 'content': c.content,
+                'is_store_owner': c.user_id == obj.store.user_id}
+
+    # A reel outlives what it advertises. Sold, handed over or archived: no
+    # card at all, it only led to a dead page. Still on sale but no stock
+    # left: the card stays, marked sold out, so the viewer is not sent to
+    # reserve what cannot be reserved.
+    _GONE_ITEM_STATUSES = ('draft', 'sold', 'transferred', 'archived')
+
+    def get_item(self, obj):
+        item = obj.item
+        if item is None:
+            return None
+        gone = item.status in self._GONE_ITEM_STATUSES
+        request = self.context.get('request')
+        # The store's owner still sees it, so the edit screen shows what is
+        # tagged (and that it is gone) instead of an untagged reel.
+        is_owner = bool(request and request.user.is_authenticated
+                        and request.user.id == obj.store.user_id)
+        if gone and not is_owner:
+            return None
+        data = ItemListSerializer(item, context=self.context).data
+        data['sold_out'] = gone or item.status == 'reserved' or item.quantity == 0
+        return data
 
     class Meta:
         model = Reel
@@ -2975,7 +3074,7 @@ class ReelCardSerializer(serializers.ModelSerializer):
             'id', 'store', 'item', 'caption', 'video_url', 'thumbnail_url',
             'duration_seconds', 'view_count', 'likes_count', 'comments_count',
             'is_liked_by_me', 'is_saved_by_me', 'status', 'created_at',
-            'published_at',
+            'published_at', 'is_following_store', 'top_comment',
         ]
         # Everything here is set by request_upload_url/finalize or by the
         # like/comment/view actions — never directly writable through
@@ -3039,9 +3138,19 @@ class ReelDetailSerializer(ReelCardSerializer):
     the reel and posting a new one.
     """
     item_id = serializers.IntegerField(write_only=True, required=False, allow_null=True)
+    # Of the views recorded, the share watched to the end: the number that
+    # tells a seller whether the video holds people, which a view count does
+    # not. Only my_reels annotates it; anywhere else it is null.
+    completion_rate = serializers.SerializerMethodField()
 
     class Meta(ReelCardSerializer.Meta):
-        fields = ReelCardSerializer.Meta.fields + ['item_id']
+        fields = ReelCardSerializer.Meta.fields + ['item_id', 'completion_rate']
+
+    def get_completion_rate(self, obj):
+        recorded = getattr(obj, 'recorded_views', None)
+        if not recorded:
+            return None
+        return round(100 * (obj.completed_views or 0) / recorded)
 
     def validate_item_id(self, value):
         # Same ownership rule as FinalizeReelSerializer.validate_item_id: a
@@ -3108,11 +3217,22 @@ class ReelCommentSerializer(serializers.ModelSerializer):
     parent_id = serializers.IntegerField(read_only=True)
     reply_to_username = serializers.SerializerMethodField()
     is_store_owner = serializers.SerializerMethodField()
+    # Annotated by the comments view (Exists); False for a guest.
+    is_liked_by_me = serializers.SerializerMethodField()
+    is_pinned = serializers.SerializerMethodField()
 
     class Meta:
         model = ReelComment
         fields = ['id', 'user_id', 'username', 'content', 'created_at',
-                  'parent_id', 'reply_to_username', 'is_store_owner']
+                  'parent_id', 'reply_to_username', 'is_store_owner',
+                  'likes_count', 'is_liked_by_me', 'is_pinned']
+
+    def get_is_liked_by_me(self, obj):
+        return bool(getattr(obj, 'is_liked_by_me', False))
+
+    def get_is_pinned(self, obj):
+        pinned_id = self.context.get('pinned_comment_id')
+        return pinned_id is not None and obj.id == pinned_id
 
     def get_reply_to_username(self, obj):
         return obj.reply_to.username if obj.reply_to_id else None
@@ -3229,12 +3349,25 @@ class LiveSessionSerializer(LiveSessionCardSerializer):
     # the store owner, who has full control regardless of this flag; the
     # app uses it to decide whether to show a viewer moderation controls.
     is_moderator = serializers.SerializerMethodField()
+    # The seller's video stopped and has not come back (yet): a viewer who
+    # joins now is told so, not shown a frozen frame.
+    seller_away = serializers.SerializerMethodField()
 
     class Meta(LiveSessionCardSerializer.Meta):
         fields = LiveSessionCardSerializer.Meta.fields + [
             'description', 'ended_at', 'queue_items', 'current_now_showing', 'current_live_auction',
-            'is_moderator',
+            'is_moderator', 'seller_away', 'pinned_comment', 'hearts_count',
         ]
+
+    pinned_comment = serializers.SerializerMethodField()
+
+    def get_pinned_comment(self, obj):
+        if obj.pinned_comment_id is None:
+            return None
+        return LiveSessionCommentSerializer(obj.pinned_comment).data
+
+    def get_seller_away(self, obj):
+        return obj.status == 'live' and obj.publisher_left_at is not None
 
     def get_current_now_showing(self, obj):
         now_showing = obj.items.filter(status='now_showing').first()
@@ -3287,10 +3420,15 @@ class LiveSessionCommentSerializer(serializers.ModelSerializer):
     (possibly anonymous) viewer and UserSerializer includes email/phone."""
     username = serializers.CharField(source='user.username', read_only=True)
     user_id = serializers.IntegerField(source='user.id', read_only=True)
+    # The seller's own words stand out from the crowd's (gold, «التاجر»).
+    is_host = serializers.SerializerMethodField()
 
     class Meta:
         model = LiveSessionComment
-        fields = ['id', 'user_id', 'username', 'content', 'created_at']
+        fields = ['id', 'user_id', 'username', 'content', 'created_at', 'is_host']
+
+    def get_is_host(self, obj):
+        return obj.user_id == obj.session.store.user_id
 
 
 class LiveSessionCommentCreateSerializer(serializers.Serializer):

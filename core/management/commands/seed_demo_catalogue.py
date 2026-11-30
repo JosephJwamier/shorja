@@ -399,6 +399,10 @@ class Command(BaseCommand):
     help = "Replace leftover test items/stores with a demo catalogue and real photos."
 
     def add_arguments(self, parser):
+        parser.add_argument(
+            "--overwrite-real-data", action="store_true",
+            help="Run outside DEBUG. It rewrites the first items and stores IN PLACE: "
+                 "on a live server those are real merchants' products.")
         parser.add_argument("--dry-run", action="store_true",
                             help="Report what would change without writing anything.")
         parser.add_argument("--skip-images", action="store_true",
@@ -407,6 +411,15 @@ class Command(BaseCommand):
                             help="Re-do the stores; leave item rows and photos untouched.")
 
     def handle(self, *args, **options):
+        from django.conf import settings
+        from django.core.management.base import CommandError
+        # It overwrites the first N items and stores whatever they are. On a
+        # live server that is merchants' products, photos and shop names.
+        if not settings.DEBUG and not options["dry_run"] and not options["overwrite_real_data"]:
+            raise CommandError(
+                "Refusing: DEBUG is off, so this looks like a live server, and this command "
+                "rewrites existing items and stores in place. Use --dry-run to see what it "
+                "would touch, or --overwrite-real-data if you really mean it.")
         self._cache = {}
         items = list(Item.objects.order_by("id"))
         stores = list(UserStore.objects.order_by("id"))

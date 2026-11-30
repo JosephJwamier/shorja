@@ -165,6 +165,7 @@ def test_exports_escape_formulas(settings):
 
 
 def test_coupon_never_below_zero(w):
+    w.buyer.phone_verified = True; w.buyer.save(update_fields=['phone_verified'])  # coupons need it
     s = UserStore.objects.create(user=w.seller, name='s', is_active=True)
     cp = StoreCoupon.objects.create(store=s, code='A', amount=500000, min_order_amount=0)
     cc = CouponCollection.objects.create(coupon=cp, user=w.buyer)

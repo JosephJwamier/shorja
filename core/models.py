@@ -2334,6 +2334,9 @@ class StoreCoupon(models.Model):
     # discount comes out of the platform's money, not the store's — the
     # seller is paid it at release (wallet_utils.pay_coupon_subsidy).
     platform_funded = models.BooleanField(default=False)
+    # How many customers may collect it; empty = no limit. Each customer
+    # collects a coupon once (CouponCollection's unique_together).
+    max_uses = models.PositiveIntegerField(null=True, blank=True)
 
     class Meta:
         unique_together = ['store', 'code']
@@ -2343,6 +2346,20 @@ class StoreCoupon(models.Model):
 
     def __str__(self):
         return f"{self.code} ({self.amount} IQD) - {self.store.name}"
+
+    def clean(self):
+        from django.core.exceptions import ValidationError
+        # A platform coupon takes its whole amount off: the order it needs
+        # must be larger, or it would be a gift (and a sale for nothing).
+        if self.platform_funded and self.min_order_amount <= self.amount:
+            raise ValidationError({'min_order_amount':
+                                   'كوبون المنصة يحتاج حداً أدنى للطلب أكبر من قيمته'})
+
+    def remaining(self):
+        """How many more customers may collect it, or None for no limit."""
+        if self.max_uses is None:
+            return None
+        return max(self.max_uses - self.collections.count(), 0)
 
     @property
     def is_valid(self):
@@ -2363,6 +2380,10 @@ class CouponCollection(models.Model):
         StoreCoupon, on_delete=models.CASCADE, related_name='collections'
     )
     collected_at = models.DateTimeField(auto_now_add=True)
+    # The verified number it was collected with. A number moves between
+    # accounts (change it on one, verify it on the next), so the account
+    # alone let one SIM collect the same coupon again and again.
+    phone = models.CharField(max_length=20, blank=True, db_index=True, editable=False)
 
     class Meta:
         unique_together = ['user', 'coupon']
@@ -2400,6 +2421,11 @@ class LiveSession(models.Model):
     scheduled_at = models.DateTimeField(null=True, blank=True)
     started_at = models.DateTimeField(null=True, blank=True)
     ended_at = models.DateTimeField(null=True, blank=True)
+    # When the seller's video stopped reaching the media server (SRS
+    # on_unpublish), cleared when it comes back. A dead phone used to leave
+    # the session 'live' for hours, still taking orders on a black screen;
+    # tasks.end_abandoned_live_sessions ends it after a grace period.
+    publisher_left_at = models.DateTimeField(null=True, blank=True, editable=False)
 
     # Denormalized counters — there's no persisted row per anonymous WS
     # viewer to COUNT() over, so these are maintained directly by
@@ -2408,6 +2434,14 @@ class LiveSession(models.Model):
     peak_viewer_count = models.PositiveIntegerField(default=0)
     total_views = models.PositiveIntegerField(default=0)
     likes_count = models.PositiveIntegerField(default=0)
+    # Taps on the screen, as many as a viewer likes (TikTok's hearts). Not
+    # likes_count, which is one per viewer and says who likes the stream.
+    hearts_count = models.PositiveIntegerField(default=0)
+    # One comment the seller (or a moderator) keeps on top: an offer, an
+    # answer everyone keeps asking for. Gone with the comment.
+    pinned_comment = models.ForeignKey(
+        'LiveSessionComment', on_delete=models.SET_NULL, null=True, blank=True,
+        related_name='+')
 
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
@@ -2592,6 +2626,11 @@ class Reel(models.Model):
         Item, on_delete=models.SET_NULL, null=True, blank=True, related_name='reels'
     )
     caption = models.TextField(blank=True)
+    # The seller's answer kept first in the comments («السعر 25 ألف»), so
+    # the same question is not asked fifty times. Gone with the comment.
+    pinned_comment = models.ForeignKey(
+        'ReelComment', on_delete=models.SET_NULL, null=True, blank=True,
+        related_name='+')
 
     # S3 object keys only — never a full URL. See video_url/thumbnail_url.
     video_key = models.CharField(max_length=500)
@@ -2665,6 +2704,31 @@ class ReelLike(models.Model):
         return f"{self.user.username} likes reel #{self.reel_id}"
 
 
+class ReelCommentLike(models.Model):
+    """A heart on a reel comment: the most liked question rises to the top."""
+    comment = models.ForeignKey('ReelComment', on_delete=models.CASCADE, related_name='likes')
+    user = models.ForeignKey(User, on_delete=models.CASCADE, related_name='reel_comment_likes')
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        unique_together = ['comment', 'user']
+        verbose_name = 'إعجاب بتعليق ريل'
+        verbose_name_plural = 'إعجابات تعليقات الريلز'
+
+
+class ReelNotInterested(models.Model):
+    """«غير مهتم»: this reel leaves the viewer's feed for good, and its
+    category weighs a little less in what is shown to them."""
+    reel = models.ForeignKey(Reel, on_delete=models.CASCADE, related_name='not_interested')
+    user = models.ForeignKey(User, on_delete=models.CASCADE, related_name='reels_not_interested')
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        unique_together = ['reel', 'user']
+        verbose_name = 'ريل غير مرغوب'
+        verbose_name_plural = 'ريلز غير مرغوبة'
+
+
 class SavedReel(models.Model):
     """A viewer bookmarking a reel to watch again (الريلز المحفوظة).
 
@@ -2723,6 +2787,8 @@ class ReelComment(models.Model):
         User, null=True, blank=True, on_delete=models.SET_NULL,
         related_name='+',
     )
+    # Denormalised from ReelCommentLike: the comments are ordered by it.
+    likes_count = models.PositiveIntegerField(default=0)
     created_at = models.DateTimeField(auto_now_add=True)
 
     class Meta:

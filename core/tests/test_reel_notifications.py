@@ -94,9 +94,9 @@ class TestLikeThrottling:
         client.post(f'/api/reels/{reel.id}/like/')
         client.post(f'/api/reels/{reel.id}/unlike/')
         client.post(f'/api/reels/{reel.id}/like/')
-        # العدّاد يعود إلى 1 فيقع على العتبة ثانية — سلوك مقبول لأن
-        # الوصول إليه يتطلب إلغاءً متعمّداً، وليس مساراً يُطرَق صدفة.
-        assert reel_notifications(owner, 'reel_liked').count() == 2
+        # العدّاد يعود إلى 1 فيقع على العتبة ثانية، لكن كل عتبة تُعلَن مرّة
+        # واحدة لكل ريل: إلغاءٌ وإعادة متكرّران كانا يُغرقان هاتف البائع.
+        assert reel_notifications(owner, 'reel_liked').count() == 1
 
 
 class TestCommentNotifications:

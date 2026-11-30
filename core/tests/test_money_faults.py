@@ -195,6 +195,7 @@ def test_buyer_cannot_cancel_once_shipped(w):
 
 
 def test_cancelled_order_gives_coupon_back(w):
+    w.buyer.phone_verified = True; w.buyer.save(update_fields=['phone_verified'])  # coupons need it
     st = UserStore.objects.create(user=w.seller, name='s', is_active=True)
     c = StoreCoupon.objects.create(store=st, code='A', amount=D(5000), min_order_amount=0)
     cc = CouponCollection.objects.create(coupon=c, user=w.buyer)

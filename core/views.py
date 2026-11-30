@@ -23,6 +23,7 @@ from .wallet_utils import (
 )
 from .services.disputes import add_reply, resolve_dispute, DisputeResolutionError
 from .services.open_sellers import is_open, open_seller_q
+from .permissions import staff_may, staff_permission
 from .services.refusals import FULL_PAYMENT_ONLY, deposit_refused_to
 from .services.wholesale import (
     NOTICE, WholesaleError, claim_handover, confirm_received, mark_notice_seen, needs_notice,
@@ -32,7 +33,7 @@ from .services.withdrawals import (
     WithdrawalReviewError, approve_withdrawal, cancel_withdrawal, not_withdrawable,
     reject_withdrawal, tell_reviewers, withdrawal_refusal,
 )
-from .services.blocking import CANNOT_MESSAGE, blocked_between
+from .services.blocking import CANNOT_MESSAGE, NOT_FOR_YOU, blocked_between, seller_refuses
 from .services.support import SUPPORT_USERNAME, start_support_chat
 from .services.moderation import archive_item, resolve_report, ReportResolutionError
 from .api_errors import server_error
@@ -49,7 +50,7 @@ from rest_framework.permissions import IsAuthenticated, AllowAny,IsAdminUser
 from rest_framework.pagination import PageNumberPagination
 from django_filters.rest_framework import DjangoFilterBackend
 from django.db import transaction, IntegrityError
-from django.db.models import Q, Count, F, Exists, OuterRef, Prefetch
+from django.db.models import Q, Count, F, Exists, OuterRef, Prefetch, Value
 from django.db.models.functions import Greatest
 from django.core.cache import cache
 from django.shortcuts import get_object_or_404
@@ -74,6 +75,7 @@ from .models import (ItemImage, ItemVariant, Location,
     LiveSessionModerator, LiveSessionBan,
     UserCategoryAffinity, record_interest,
     Reel, ReelLike, ReelComment, ReelView, SavedReel, Favorite,
+    ReelCommentLike, ReelNotInterested,
 )
 
 from .serializers import (store_name_of, ItemImageSerializer, FixedPriceListingCreateSerializer,
@@ -155,6 +157,13 @@ def announce_live(session):
 
 
 STORE_CLOSED = 'متجرك مغلق — افتحه أولاً لتبدأ البث'
+
+
+def _tell_dispute_opened(dispute):
+    try:
+        notify_dispute_created(dispute)
+    except Exception as e:
+        logger.error(f"Failed to notify dispute {dispute.pk}: {e}")
 
 
 NO_COURIER = 'الدفع بالعربون غير متاح حالياً لعدم وجود شركة توصيل — ادفع المبلغ كاملاً'
@@ -249,7 +258,7 @@ class UserViewSet(viewsets.ModelViewSet):
     permission_classes = [IsAuthenticated]
 
     def get_queryset(self):
-        if self.request.user.is_staff:
+        if staff_may(self.request.user, 'view_user'):
             return User.objects.all()
         return User.objects.filter(id=self.request.user.id)
 
@@ -430,6 +439,10 @@ class UserViewSet(viewsets.ModelViewSet):
             from .services.moderation import close_store
             for store in UserStore.objects.filter(user=user):
                 close_store(store)
+            # The reels too: an account that asked to be deleted should not keep
+            # playing in the feed. Same path as the owner's delete button.
+            from .services.reels import delete_user_reels
+            delete_user_reels(user)
 
         return Response({'success': True, 'message': 'تم حذف الحساب بنجاح.'})
 
@@ -462,7 +475,7 @@ class ItemViewSet(viewsets.ModelViewSet):
             return queryset
         queryset = item_related(queryset)
         user = self.request.user
-        if user.is_authenticated and user.is_staff:
+        if staff_may(user, 'view_item'):
             return queryset
         # Not published, or taken down: its owner's, and whoever has an order
         # on it (their order page still opens it). Nobody else's.
@@ -770,7 +783,9 @@ class ItemViewSet(viewsets.ModelViewSet):
 
         return Response({
             'success': False,
-            'message': 'بيانات غير صالحة',
+            # The reason itself («أقل سعر مسموح…»), not a generic «بيانات غير
+            # صالحة» that leaves the seller guessing which number is wrong.
+            'message': _first_error_message(serializer.errors) or 'بيانات غير صالحة',
             'errors': serializer.errors
         }, status=status.HTTP_400_BAD_REQUEST)
 
@@ -1108,6 +1123,12 @@ class SafeRankingCacheMixin:
             logger.warning('Ranking cache read failed for key %s', key, exc_info=True)
             return None
 
+    def _cache_delete(self, key):
+        try:
+            cache.delete(key)
+        except Exception:
+            logger.warning('Ranking cache delete failed for key %s', key, exc_info=True)
+
     def _cache_set(self, key, value, ttl):
         try:
             cache.set(key, value, ttl)
@@ -1168,14 +1189,19 @@ class FixedPriceListingViewSet(SafeRankingCacheMixin, viewsets.ReadOnlyModelView
             limit = self.SIMILAR_DEFAULT_LIMIT
         limit = max(1, min(limit, self.SIMILAR_MAX_LIMIT))
 
-        cache_key = f'similar_listings:{listing.pk}:{limit}'
-        cached = self._cache_get(cache_key)
-        if cached is not None:
-            return Response(cached)
+        # The ids only, never the serialized rows: those are shaped for the
+        # one who asked (a seller's own cost price and phone, their favourites)
+        # and were then served to everyone for five minutes.
+        cache_key = f'similar_listing_ids:{listing.pk}:{limit}'
+        ids = self._cache_get(cache_key)
+        if ids is None:
+            ids = [x.pk for x in self._similar_listings(listing, limit)]
+            self._cache_set(cache_key, ids, self.SIMILAR_CACHE_TTL)
 
-        results = self._similar_listings(listing, limit)
+        # Rebuilt for this viewer, in the cached order, from what still sells.
+        by_id = item_related(self.get_queryset(), 'item').filter(pk__in=ids).in_bulk()
+        results = [by_id[pk] for pk in ids if pk in by_id]
         data = FixedPriceListingSerializer(results, many=True, context={'request': request}).data
-        self._cache_set(cache_key, data, self.SIMILAR_CACHE_TTL)
         return Response(data)
 
     @action(detail=False, methods=['get'], permission_classes=[AllowAny])
@@ -1420,7 +1446,7 @@ class AuctionViewSet(viewsets.ReadOnlyModelViewSet):
             queryset = user_related(item_related(queryset, 'item'), 'winner').prefetch_related(
                 'bids__bidder__store__badges')
             user = self.request.user
-            if not user.is_staff:
+            if not staff_may(user, 'view_auctionlisting'):
                 # A suspended seller's: still opened by those who bid on it.
                 mine = Q(item__owner=user) | Q(Exists(Bid.objects.filter(
                     auction=OuterRef('pk'), bidder=user))) if user.is_authenticated else Q(pk__in=[])
@@ -1500,6 +1526,9 @@ class AuctionViewSet(viewsets.ReadOnlyModelViewSet):
                 ).get(pk=auction.pk)
 
                 # Check if auction is active (re-checked against the locked row)
+                if seller_refuses(auction.item.owner_id, request.user.id):
+                    return Response({'success': False, 'message': NOT_FOR_YOU},
+                                    status=status.HTTP_403_FORBIDDEN)
                 if (not auction.is_active() or not is_open(auction.item.owner)
                         or auction.item.status == 'archived'):
                     return Response({
@@ -2123,6 +2152,23 @@ def _create_quick_live_item(owner, title, description, category_id, condition, q
     )
 
 
+def _first_error_message(errors):
+    """The first human-readable message in a DRF errors dict/list, or None."""
+    if isinstance(errors, dict):
+        for value in errors.values():
+            found = _first_error_message(value)
+            if found:
+                return found
+    elif isinstance(errors, (list, tuple)):
+        for value in errors:
+            found = _first_error_message(value)
+            if found:
+                return found
+    elif errors:
+        return str(errors)
+    return None
+
+
 def _can_moderate_live_session(user, session):
     """True for the session's own store owner, or any user that owner has
     added as a moderator for this specific session (LiveSessionModerator is
@@ -2163,6 +2209,7 @@ class LiveSessionViewSet(mixins.CreateModelMixin, mixins.RetrieveModelMixin,
                             'moderators', 'moderator_detail']:
             return [IsStoreOwner()]
         if self.action in ['reserve', 'like', 'unlike', 'my_sessions', 'comments', 'comment_detail',
+                            'hearts', 'pin_comment',
                             'viewers', 'bans', 'ban_detail', 'join_token',
                             'show_item', 'catalog', 'quick_show', 'quick_auction']:
             return [IsAuthenticated()]
@@ -2182,7 +2229,7 @@ class LiveSessionViewSet(mixins.CreateModelMixin, mixins.RetrieveModelMixin,
 
     def get_queryset(self):
         queryset = super().get_queryset()
-        if self.action == 'list' and not getattr(self.request.user, 'is_staff', False):
+        if self.action == 'list' and not staff_may(self.request.user, 'view_livesession'):
             # A closed store sells nothing, on air included.
             queryset = queryset.filter(open_seller_q('store__user'))
         if self.action == 'retrieve':
@@ -2290,6 +2337,40 @@ class LiveSessionViewSet(mixins.CreateModelMixin, mixins.RetrieveModelMixin,
             'message': 'أنت الآن في بث مباشر',
             'data': LiveSessionSerializer(session, context={'request': request}).data
         }, status=status.HTTP_200_OK)
+
+    @action(detail=True, methods=['get'])
+    def summary(self, request, pk=None):
+        """What a broadcast brought in, for its seller: how long, who watched,
+        what sold and who followed. Owner only (get_permissions' fallthrough
+        and IsStoreOwner's object check)."""
+        from django.db.models import Count, Sum
+        session = self.get_object()
+        end = session.ended_at or timezone.now()
+        duration = int((end - session.started_at).total_seconds()) if session.started_at else 0
+        orders = Reservation.objects.filter(live_session=session).exclude(
+            status__in=('cancelled', 'expired'))
+        sold = orders.aggregate(n=Count('id'), pieces=Sum('quantity'), total=Sum('total_price'))
+        auctions = session.auctions.all()
+        won = auctions.filter(winner__isnull=False)
+        followers = (StoreFollow.objects.filter(
+            store=session.store, created_at__gte=session.started_at, created_at__lte=end).count()
+            if session.started_at else 0)
+        return Response({'success': True, 'data': {
+            'status': session.status,
+            'duration_seconds': max(duration, 0),
+            'peak_viewer_count': session.peak_viewer_count,
+            'total_views': session.total_views,
+            'likes_count': session.likes_count,
+            'hearts_count': session.hearts_count,
+            'comments_count': session.comments.count(),
+            'orders_count': sold['n'] or 0,
+            'pieces_sold': sold['pieces'] or 0,
+            'orders_total': str(sold['total'] or Decimal('0.00')),
+            'auctions_count': auctions.count(),
+            'auctions_won': won.count(),
+            'auctions_total': str(won.aggregate(t=Sum('current_price'))['t'] or Decimal('0.00')),
+            'new_followers': followers,
+        }})
 
     @action(detail=True, methods=['post'], url_path='end-session')
     def end_session(self, request, pk=None):
@@ -2869,7 +2950,8 @@ class LiveSessionViewSet(mixins.CreateModelMixin, mixins.RetrieveModelMixin,
 
         if request.method == 'GET':
             limit = _limit(request)
-            recent = list(session.comments.select_related('user').order_by('-created_at')[:limit])
+            recent = list(session.comments.select_related('user', 'session__store')
+                          .order_by('-created_at')[:limit])
             recent.reverse()  # oldest first, chat-feed order
             return Response({
                 'success': True,
@@ -2923,8 +3005,11 @@ class LiveSessionViewSet(mixins.CreateModelMixin, mixins.RetrieveModelMixin,
                 'message': 'لا يمكنك حذف هذا التعليق'
             }, status=status.HTTP_403_FORBIDDEN)
 
-        comment.delete()
+        was_pinned = session.pinned_comment_id == comment.id
+        comment.delete()  # pinned_comment is SET_NULL
         broadcast_live_event(session.id, 'comment_deleted', {'comment_id': int(comment_id)})
+        if was_pinned:
+            broadcast_live_event(session.id, 'comment_unpinned', {})
 
         return Response({'success': True, 'message': 'حُذف التعليق'}, status=status.HTTP_200_OK)
 
@@ -3109,6 +3194,12 @@ class LiveSessionViewSet(mixins.CreateModelMixin, mixins.RetrieveModelMixin,
                 'success': False,
                 'message': 'البث غير جارٍ'
             }, status=status.HTTP_400_BAD_REQUEST)
+        # The seller's video is gone: nobody is there to sell what is on screen.
+        if session.publisher_left_at is not None:
+            return Response({
+                'success': False, 'code': 'seller_away',
+                'message': 'انقطع بث التاجر — انتظر عودته لتحجز'
+            }, status=status.HTTP_400_BAD_REQUEST)
 
         serializer = ReserveLiveItemSerializer(data=request.data, context={'request': request})
         if not serializer.is_valid():
@@ -3145,6 +3236,9 @@ class LiveSessionViewSet(mixins.CreateModelMixin, mixins.RetrieveModelMixin,
                         'success': False,
                         'message': 'لا يمكنك حجز منتجك'
                     }, status=status.HTTP_403_FORBIDDEN)
+                if seller_refuses(item.owner_id, request.user.id):
+                    return Response({'success': False, 'message': NOT_FOR_YOU},
+                                    status=status.HTTP_403_FORBIDDEN)
                 if item.status not in ('active', 'reserved') or not is_open(item.owner):
                     return Response({
                         'success': False,
@@ -3276,6 +3370,7 @@ class LiveSessionViewSet(mixins.CreateModelMixin, mixins.RetrieveModelMixin,
         broadcast_live_event(session.id, 'item_reserved', {
             'queue_item_id': queue_item.id,
             'item_id': item.id,
+            'item_title': item.title,  # «فلان حجز <القطعة>» on every screen
             'reservation_id': reservation.id,
             'buyer_username': request.user.username,
             'quantity': quantity,
@@ -3313,6 +3408,57 @@ class LiveSessionViewSet(mixins.CreateModelMixin, mixins.RetrieveModelMixin,
             'is_liked': True,
             'likes_count': session.likes_count,
         }, status=status.HTTP_200_OK)
+
+    # A viewer's taps arrive in one request every couple of seconds, not one
+    # each: a crowd tapping away would otherwise be a request storm.
+    HEARTS_PER_BATCH = 30
+    HEARTS_BATCH_EVERY_SECONDS = 1
+
+    @action(detail=True, methods=['post'])
+    def hearts(self, request, pk=None):
+        """Floating hearts: `count` taps since the last batch. Everyone in
+        the room sees them fly; the total feeds the seller's summary."""
+        from django.core.cache import cache
+        session = self.get_object()
+        if session.status != 'live':
+            return Response({'success': False, 'message': 'البث غير جارٍ'},
+                            status=status.HTTP_400_BAD_REQUEST)
+        try:
+            count = int(request.data.get('count', 1))
+        except (TypeError, ValueError):
+            count = 1
+        count = max(1, min(count, self.HEARTS_PER_BATCH))
+        # One batch a second per viewer; a faster client is not an error,
+        # its extra taps are just not counted.
+        if not cache.add(f'live-hearts:{session.id}:{request.user.id}', 1,
+                         self.HEARTS_BATCH_EVERY_SECONDS):
+            return Response({'success': True, 'counted': 0})
+        LiveSession.objects.filter(pk=session.pk).update(hearts_count=F('hearts_count') + count)
+        broadcast_live_event(session.id, 'hearts', {'count': count, 'user_id': request.user.id})
+        return Response({'success': True, 'counted': count})
+
+    @action(detail=True, methods=['post', 'delete'], url_path='pin-comment')
+    def pin_comment(self, request, pk=None):
+        """POST {comment_id} pins one of this stream's comments on top for
+        everyone; DELETE takes it down. The seller or a session moderator."""
+        session = self.get_object()
+        if not _can_moderate_live_session(request.user, session):
+            return Response({'success': False, 'message': 'للتاجر والمشرفين فقط'},
+                            status=status.HTTP_403_FORBIDDEN)
+        if request.method == 'DELETE':
+            LiveSession.objects.filter(pk=session.pk).update(pinned_comment=None)
+            broadcast_live_event(session.id, 'comment_unpinned', {})
+            return Response({'success': True})
+        try:
+            comment = session.comments.select_related('user', 'session__store').get(
+                id=int(request.data.get('comment_id')))
+        except (TypeError, ValueError, LiveSessionComment.DoesNotExist):
+            return Response({'success': False, 'message': 'التعليق غير موجود'},
+                            status=status.HTTP_404_NOT_FOUND)
+        LiveSession.objects.filter(pk=session.pk).update(pinned_comment=comment)
+        data = LiveSessionCommentSerializer(comment).data
+        broadcast_live_event(session.id, 'comment_pinned', data)
+        return Response({'success': True, 'data': data})
 
     @action(detail=True, methods=['post'])
     def unlike(self, request, pk=None):
@@ -3353,7 +3499,8 @@ class ReelViewSet(SafeRankingCacheMixin,
         if self.action == 'comments' and self.request.method == 'GET':
             return [AllowAny()]
         if self.action in ('like', 'unlike', 'comments', 'comment_detail',
-                            'save', 'unsave', 'saved'):
+                            'save', 'unsave', 'saved', 'comment_like',
+                            'pin_comment', 'not_interested'):
             return [IsAuthenticated()]
         return [AllowAny()]
 
@@ -3371,7 +3518,8 @@ class ReelViewSet(SafeRankingCacheMixin,
         # Discovery (list) only ever shows published reels — pending/failed/
         # archived rows are only reachable through my_reels (owner) or a
         # direct retrieve/finalize by the owning store.
-        if not getattr(self.request.user, 'is_staff', False):
+        sees_all = staff_may(self.request.user, 'view_reel')
+        if not sees_all:
             queryset = queryset.filter(store__user__is_active=True)
             # A closed store's reels lead to goods nobody can buy; its owner
             # still sees their own.
@@ -3381,7 +3529,7 @@ class ReelViewSet(SafeRankingCacheMixin,
             queryset = queryset.filter(shown)
         if self.action == 'list':
             queryset = queryset.filter(status='published')
-        elif not getattr(self.request.user, 'is_staff', False):
+        elif not sees_all:
             # An unpublished reel is its store's alone, by its link as well.
             visible = Q(status='published')
             if self.request.user.is_authenticated:
@@ -3434,6 +3582,10 @@ class ReelViewSet(SafeRankingCacheMixin,
             # واحد مشترك يكفي للجميع.
             ordered = [row[0] for row in pool]
         else:
+            unwanted = set(ReelNotInterested.objects.filter(user=user)
+                           .values_list('reel_id', flat=True))
+            if unwanted:
+                pool = [row for row in pool if row[0] not in unwanted]
             seen_ids = set(
                 ReelView.objects.filter(user=user).values_list('reel_id', flat=True))
             followed_store_ids = set(
@@ -3482,6 +3634,7 @@ class ReelViewSet(SafeRankingCacheMixin,
                 .select_related('store', 'store__user', 'item'))
         }
         ordered_page = [by_id[i] for i in page_ids if i in by_id]
+        self.attach_top_comments(ordered_page)
 
         serializer = ReelCardSerializer(
             ordered_page, many=True, context={'request': request})
@@ -3514,7 +3667,36 @@ class ReelViewSet(SafeRankingCacheMixin,
             is_saved_by_me=Exists(
                 SavedReel.objects.filter(reel_id=OuterRef('pk'), user_id=user.id)
             ),
+            is_following_store=Exists(
+                StoreFollow.objects.filter(store_id=OuterRef('store_id'), follower_id=user.id)
+            ),
         )
+
+    @staticmethod
+    def attach_top_comments(reels):
+        """Sets `top_comment_obj` on each reel: its pinned comment, else its
+        most liked top-level one (newest first among equals). Two queries
+        for the whole page, whatever its size."""
+        from django.db.models import Subquery
+        if not reels:
+            return
+        best = (ReelComment.objects.filter(reel_id=OuterRef('pk'), parent__isnull=True)
+                .order_by('-likes_count', '-created_at').values('id')[:1])
+        chosen = dict(Reel.objects.filter(id__in=[r.id for r in reels])
+                      .annotate(best_id=Subquery(best))
+                      .values_list('id', 'best_id'))
+        for r in reels:
+            if r.pinned_comment_id:
+                chosen[r.id] = r.pinned_comment_id
+        comments = ReelComment.objects.select_related('user').in_bulk(
+            [cid for cid in chosen.values() if cid])
+        for r in reels:
+            r.top_comment_obj = comments.get(chosen.get(r.id))
+
+    def retrieve(self, request, *args, **kwargs):
+        reel = self.get_object()
+        self.attach_top_comments([reel])
+        return Response(self.get_serializer(reel).data)
 
     @swagger_auto_schema(
         operation_description="Request presigned S3 PUT URLs for a new reel's video (and optional thumbnail) — creates a pending_upload Reel immediately",
@@ -3681,6 +3863,9 @@ class ReelViewSet(SafeRankingCacheMixin,
         queryset = (
             Reel.objects.filter(store=store).exclude(status='deleted')
             .select_related('store', 'item')
+            # ReelDetailSerializer.completion_rate reads these.
+            .annotate(recorded_views=Count('view_records'),
+                      completed_views=Count('view_records', filter=Q(view_records__completed=True)))
             if store else Reel.objects.none()
         )
         page = self.paginate_queryset(queryset)
@@ -3808,27 +3993,37 @@ class ReelViewSet(SafeRankingCacheMixin,
         """List recent comments with their replies (GET, public) or post a
         comment or a reply (POST, authenticated)"""
         reel = self.get_object()
-        ctx = {'store_owner_id': reel.store.user_id if reel.store_id else None}
+        ctx = {'store_owner_id': reel.store.user_id if reel.store_id else None,
+               'pinned_comment_id': reel.pinned_comment_id}
 
         if request.method == 'GET':
             limit = _limit(request)
-            # الحدّ على التعليقات الرئيسية وحدها: ردود تعليقٍ مقطوعة من
-            # منتصفها تُبقي سؤالاً بلا جوابه الظاهر.
-            recent = list(
+            liked = (Exists(ReelCommentLike.objects.filter(
+                comment_id=OuterRef('pk'), user_id=request.user.id))
+                if request.user.is_authenticated else Value(False))
+            from django.db.models import Case, When, IntegerField
+            # Pinned, then the seller's answers, then the most liked, then
+            # the newest: the order a buyer wants to read them in.
+            rank = Case(
+                When(id=reel.pinned_comment_id or 0, then=0),
+                When(user_id=ctx['store_owner_id'] or 0, then=1),
+                default=2, output_field=IntegerField())
+            ordered = list(
                 reel.comments.filter(parent__isnull=True)
                 .select_related('user')
+                .annotate(is_liked_by_me=liked, rank=rank)
                 .prefetch_related(Prefetch(
                     'replies',
                     queryset=ReelComment.objects.select_related('user', 'reply_to')
+                    .annotate(is_liked_by_me=liked)
                     .order_by('created_at', 'id'),
                     to_attr='thread_replies',
                 ))
-                .order_by('-created_at')[:limit]
+                .order_by('rank', '-likes_count', '-created_at')[:limit]
             )
-            recent.reverse()  # oldest first, chat-feed order
             return Response({
                 'success': True,
-                'data': ReelCommentThreadSerializer(recent, many=True, context=ctx).data
+                'data': ReelCommentThreadSerializer(ordered, many=True, context=ctx).data
             })
 
         serializer = ReelCommentCreateSerializer(data=request.data)
@@ -3901,6 +4096,65 @@ class ReelViewSet(SafeRankingCacheMixin,
         return Response({
             'success': True, 'message': 'حُذف التعليق', 'removed': removed,
         }, status=status.HTTP_200_OK)
+
+    @action(detail=True, methods=['post', 'delete'],
+            url_path=r'comments/(?P<comment_id>[^/.]+)/like')
+    def comment_like(self, request, pk=None, comment_id=None):
+        """POST likes a comment, DELETE takes the like back."""
+        reel = self.get_object()
+        comment = reel.comments.filter(id=comment_id).first()
+        if comment is None:
+            return Response({'success': False, 'message': 'التعليق غير موجود'},
+                            status=status.HTTP_404_NOT_FOUND)
+        if request.method == 'POST':
+            _, created = ReelCommentLike.objects.get_or_create(comment=comment, user=request.user)
+            if created:
+                ReelComment.objects.filter(pk=comment.pk).update(likes_count=F('likes_count') + 1)
+        else:
+            deleted, _ = ReelCommentLike.objects.filter(comment=comment, user=request.user).delete()
+            if deleted:
+                ReelComment.objects.filter(pk=comment.pk, likes_count__gt=0).update(
+                    likes_count=F('likes_count') - 1)
+        comment.refresh_from_db(fields=['likes_count'])
+        return Response({'success': True, 'likes_count': comment.likes_count,
+                         'is_liked': request.method == 'POST'})
+
+    @action(detail=True, methods=['post', 'delete'], url_path='pin-comment')
+    def pin_comment(self, request, pk=None):
+        """The reel's store owner pins one top-level comment ({comment_id}),
+        or takes it down (DELETE)."""
+        reel = self.get_object()
+        if reel.store.user_id != request.user.id:
+            return Response({'success': False, 'message': 'لصاحب المتجر فقط'},
+                            status=status.HTTP_403_FORBIDDEN)
+        if request.method == 'DELETE':
+            Reel.objects.filter(pk=reel.pk).update(pinned_comment=None)
+            return Response({'success': True})
+        try:
+            comment = reel.comments.get(id=int(request.data.get('comment_id')),
+                                        parent__isnull=True)
+        except (TypeError, ValueError, ReelComment.DoesNotExist):
+            return Response({'success': False, 'message': 'يُثبَّت تعليق رئيسي من هذا الريل فقط'},
+                            status=status.HTTP_404_NOT_FOUND)
+        Reel.objects.filter(pk=reel.pk).update(pinned_comment=comment)
+        return Response({'success': True, 'comment_id': comment.id})
+
+    @action(detail=True, methods=['post'], url_path='not-interested')
+    def not_interested(self, request, pk=None):
+        """«غير مهتم»: gone from this viewer's feed, and its category counts
+        for a little less in what they are shown."""
+        from django.db.models import Case, When
+        reel = self.get_object()
+        _, created = ReelNotInterested.objects.get_or_create(reel=reel, user=request.user)
+        category = getattr(reel.item, 'category_id', None) if reel.item_id else None
+        if created and category:
+            # Case, not Greatest(score - 2, 0): score is unsigned, and MySQL
+            # refuses to compute score - 2 below zero before Greatest sees it.
+            UserCategoryAffinity.objects.filter(user=request.user, category_id=category).update(
+                score=Case(When(score__gt=2, then=F('score') - 2), default=0))
+        # The cached feed order still holds it; the next page must not.
+        self._cache_delete('reel_feed_ids:%s' % request.user.id)
+        return Response({'success': True})
 
     @action(detail=True, methods=['post'])
     def view(self, request, pk=None):
@@ -3991,29 +4245,8 @@ class ReelViewSet(SafeRankingCacheMixin,
         object is recoverable garbage while a live row pointing at deleted
         media is a permanently broken reel.
         """
-        reel = self.get_object()
-        reel_id = reel.id
-        video_key, thumbnail_key = reel.video_key, reel.thumbnail_key
-
-        if reel.reports.exists():
-            reel.status = 'deleted'
-            reel.video_key = ''
-            reel.thumbnail_key = ''
-            reel.save(update_fields=['status', 'video_key', 'thumbnail_key'])
-        else:
-            reel.delete()
-
-        for key in (video_key, thumbnail_key):
-            if not key:
-                continue
-            try:
-                aws_utils.delete_object(key)
-            except Exception:
-                # The row is already gone; a failed S3 delete leaves an
-                # unreachable object, not a broken reel. Log it for the
-                # bucket audit rather than failing the owner's request.
-                logger.exception('Failed to delete S3 object %s for reel %s', key, reel_id)
-
+        from .services.reels import delete_reel_for_good
+        delete_reel_for_good(self.get_object())
         return Response({
             'success': True,
             'message': 'تم حذف الريل نهائياً',
@@ -4126,7 +4359,7 @@ class ReservationViewSet(mixins.RetrieveModelMixin,
         if self.action == 'list':
             base = reservation_related(base)
 
-        if self.request.user.is_staff or self.request.user.is_superuser:
+        if staff_may(self.request.user, 'view_reservation'):
             return base.all().order_by('-reserved_at')
 
         from django.db.models import Q
@@ -4218,6 +4451,9 @@ class ReservationViewSet(mixins.RetrieveModelMixin,
                 'success': False,
                 'message': 'لا يمكنك حجز منتجك'
             }, status=status.HTTP_403_FORBIDDEN)
+        if seller_refuses(item.owner_id, request.user.id):
+            return Response({'success': False, 'message': NOT_FOR_YOU},
+                            status=status.HTTP_403_FORBIDDEN)
 
         try:
             with transaction.atomic():
@@ -4286,6 +4522,13 @@ class ReservationViewSet(mixins.RetrieveModelMixin,
                         return Response({
                             'success': False,
                             'message': 'هذا الكوبون لا يخص متجر هذا المنتج'
+                        }, status=status.HTTP_400_BAD_REQUEST)
+
+                    # Collected before numbers had to be verified: still not usable.
+                    if not request.user.phone_verified:
+                        return Response({
+                            'success': False, 'code': 'phone_unverified',
+                            'message': 'وثّق رقم هاتفك أولاً لتستعمل الكوبون'
                         }, status=status.HTTP_400_BAD_REQUEST)
 
                     if (unit_price * quantity) < coupon_collection.coupon.min_order_amount:
@@ -4378,7 +4621,13 @@ class ReservationViewSet(mixins.RetrieveModelMixin,
                 else:
                     deposit_amount = fixed_listing.deposit_amount * quantity
 
-                if coupon_collection:
+                if coupon_collection and coupon_collection.coupon.platform_funded:
+                    # The platform's coupon is a fixed sum off an order above its
+                    # minimum, which is always larger than the sum (StoreCoupon.clean).
+                    coupon_discount = min(coupon_collection.coupon.amount, total_price)
+                    total_price -= coupon_discount
+                    deposit_amount = min(deposit_amount, total_price)
+                elif coupon_collection:
                     # A coupon is a discount, not a gift: one that left a dinar
                     # to pay made a confirmed sale and a review for no commission.
                     coupon_discount = min(
@@ -5308,7 +5557,7 @@ class DeliveryOrderViewSet(viewsets.ReadOnlyModelViewSet):
             return DeliveryOrder.objects.none()
 
         user = self.request.user
-        if user.is_staff or user.is_superuser:
+        if staff_may(user, 'view_deliveryorder'):
             return DeliveryOrder.objects.all()
 
         company = getattr(user, 'delivery_company', None)
@@ -5642,7 +5891,7 @@ class DisputeViewSet(viewsets.ModelViewSet):
                                     'complainant', 'defendant').prefetch_related('replies__images', 'replies__author')
 
         # Users see disputes they're involved in
-        if self.request.user.is_staff:
+        if staff_may(self.request.user, 'view_dispute'):
             return disputes
 
         return disputes.filter(
@@ -5804,6 +6053,9 @@ class DisputeViewSet(viewsets.ModelViewSet):
                 if reservation:
                     reservation.status = 'disputed'
                     reservation.save(update_fields=['status'])
+                # The other side's money is held now: they must know, and so
+                # must whoever decides.
+                transaction.on_commit(lambda: _tell_dispute_opened(dispute))
 
             return Response({
                 'success': True,
@@ -5834,7 +6086,7 @@ class DisputeViewSet(viewsets.ModelViewSet):
             404: "Dispute not found"
         }
     )
-    @action(detail=True, methods=['post'], permission_classes=[IsAdminUser])
+    @action(detail=True, methods=['post'], permission_classes=[staff_permission('change_dispute')])
     def resolve(self, request, pk=None):
         """Admin resolves a dispute"""
         dispute = self.get_object()
@@ -5898,7 +6150,7 @@ class ReportViewSet(viewsets.ModelViewSet):
         qs = Report.objects.select_related(
             'reporter', 'reported_item', 'reported_store', 'reported_user', 'reviewed_by'
         )
-        if self.request.user.is_staff:
+        if staff_may(self.request.user, 'view_report'):
             return qs
 
         # A regular user only ever sees reports they filed themselves —
@@ -5979,7 +6231,7 @@ class ReportViewSet(viewsets.ModelViewSet):
             404: "Report not found"
         }
     )
-    @action(detail=True, methods=['post'], permission_classes=[IsAdminUser])
+    @action(detail=True, methods=['post'], permission_classes=[staff_permission('change_report')])
     def resolve(self, request, pk=None):
         """Admin closes out a report, optionally applying a moderation action"""
         report = self.get_object()
@@ -6210,6 +6462,15 @@ class RepresentativeViewSet(viewsets.ModelViewSet):
                 'message': 'لا يمكن قبول هذا الطلب'
             }, status=status.HTTP_400_BAD_REQUEST)
 
+        # A request sent before one link per person was the rule.
+        if Representative.objects.filter(
+                item_id=representative.item_id, representative_id=representative.representative_id,
+                status__in=('accepted', 'active')).exclude(pk=representative.pk).exists():
+            return Response({
+                'success': False,
+                'message': 'هذا الشخص مندوب لهذا المنتج بالفعل — عدّل عمولته من مندوبيته القائمة'
+            }, status=status.HTTP_400_BAD_REQUEST)
+
         try:
             with transaction.atomic():
                 representative.status = 'accepted'
@@ -6218,7 +6479,9 @@ class RepresentativeViewSet(viewsets.ModelViewSet):
 
                 # Notify representative
                 from .tasks import send_representative_accepted_notification
-                send_representative_accepted_notification.delay(representative.id)
+                # After the commit: a worker that runs first finds no row, or the old one.
+                transaction.on_commit(
+                    lambda: send_representative_accepted_notification.delay(representative.id))
 
             return Response({
                 'success': True,
@@ -6277,7 +6540,9 @@ class RepresentativeViewSet(viewsets.ModelViewSet):
 
                 # Notify representative
                 from .tasks import send_representative_rejected_notification
-                send_representative_rejected_notification.delay(representative.id)
+                # After the commit: a worker that runs first finds no row, or the old one.
+                transaction.on_commit(
+                    lambda: send_representative_rejected_notification.delay(representative.id))
 
             return Response({
                 'success': True,
@@ -6323,7 +6588,9 @@ class RepresentativeViewSet(viewsets.ModelViewSet):
 
                 # Notify the other party
                 from .tasks import send_representative_cancelled_notification
-                send_representative_cancelled_notification.delay(representative.id, request.user.id)
+                # After the commit: a worker that runs first finds no row, or the old one.
+                transaction.on_commit(lambda: send_representative_cancelled_notification.delay(
+                    representative.id, request.user.id))
 
             return Response({
                 'success': True,
@@ -6404,6 +6671,9 @@ class RepresentativeViewSet(viewsets.ModelViewSet):
                 'success': False,
                 'message': 'لا يمكنك حجز منتجك'
             }, status=status.HTTP_403_FORBIDDEN)
+        if seller_refuses(item.owner_id, request.user.id):
+            return Response({'success': False, 'message': NOT_FOR_YOU},
+                            status=status.HTTP_403_FORBIDDEN)
 
         # Buyer cannot be the representative
         if representative_assignment.representative == request.user:
@@ -6516,17 +6786,14 @@ class RepresentativeViewSet(viewsets.ModelViewSet):
 
                 # Notify representative about the sale
                 from .tasks import send_representative_sale_notification
-                send_representative_sale_notification.delay(
-                    reservation.id,
-                    representative_assignment.id
-                )
+                # After the commit: a worker that runs first finds no row, or the old one.
+                transaction.on_commit(lambda: send_representative_sale_notification.delay(
+                    reservation.id, representative_assignment.id))
 
                 # Notify owner
                 from .tasks import send_reservation_created_notification
-                send_reservation_created_notification.delay(
-                    reservation.id,
-                    item.owner.id
-                )
+                transaction.on_commit(lambda: send_reservation_created_notification.delay(
+                    reservation.id, item.owner.id))
 
             return Response({
                 'success': True,
@@ -6772,6 +7039,9 @@ class ItemTransferViewSet(viewsets.ModelViewSet):
 
         v = serializer.validated_data
         item = Item.objects.get(id=v['item_id'])
+        if seller_refuses(item.owner_id, request.user.id):
+            return Response({'success': False, 'message': NOT_FOR_YOU},
+                            status=status.HTTP_403_FORBIDDEN)
 
         with transaction.atomic():
             variant, variant_error = _resolve_variant(item, v.get('variant_id'))
@@ -8405,7 +8675,12 @@ class UserStoreViewSet(viewsets.ModelViewSet):
         if is_owner:
             coupons = store.coupons.all()
         else:
-            coupons = [c for c in store.coupons.filter(is_active=True) if c.is_valid]
+            mine = set()
+            if request.user.is_authenticated:
+                mine = set(CouponCollection.objects.filter(
+                    user=request.user, coupon__store=store).values_list('coupon_id', flat=True))
+            coupons = [c for c in store.coupons.filter(is_active=True)
+                       if c.is_valid and (c.id in mine or c.remaining() != 0)]
         return Response({
             'success': True,
             'count': len(coupons),
@@ -8428,6 +8703,13 @@ class UserStoreViewSet(viewsets.ModelViewSet):
             }, status=status.HTTP_403_FORBIDDEN)
 
         coupon = get_object_or_404(StoreCoupon, pk=coupon_id, store=store)
+
+        # The platform pays for it, so the platform alone decides it.
+        if coupon.platform_funded:
+            return Response({
+                'success': False, 'code': 'platform_coupon',
+                'message': 'هذا كوبون مكافأة من الشورجة — تعدّله الإدارة فقط'
+            }, status=status.HTTP_403_FORBIDDEN)
 
         if request.method == 'DELETE':
             # Soft-delete: CouponCollection CASCADEs from StoreCoupon, so a
@@ -8483,7 +8765,29 @@ class UserStoreViewSet(viewsets.ModelViewSet):
             return Response({
                 'success': False, 'message': 'انتهت صلاحية الكوبون'
             }, status=status.HTTP_400_BAD_REQUEST)
-        CouponCollection.objects.get_or_create(user=request.user, coupon=coupon)
+        # One account per person: a verified number. Otherwise a coupon is
+        # collected again by every account its owner opens.
+        if not request.user.phone_verified:
+            return Response({
+                'success': False, 'code': 'phone_unverified',
+                'message': 'وثّق رقم هاتفك أولاً لتجمع الكوبونات'
+            }, status=status.HTTP_400_BAD_REQUEST)
+        with transaction.atomic():
+            # Locked, so two customers cannot both take the last one.
+            coupon = StoreCoupon.objects.select_for_update().get(pk=coupon.pk)
+            if not CouponCollection.objects.filter(user=request.user, coupon=coupon).exists():
+                if CouponCollection.objects.filter(coupon=coupon, phone=request.user.phone).exists():
+                    return Response({
+                        'success': False, 'code': 'coupon_taken_by_number',
+                        'message': 'جُمع هذا الكوبون برقم هاتفك من قبل'
+                    }, status=status.HTTP_400_BAD_REQUEST)
+                if coupon.max_uses is not None and coupon.collections.count() >= coupon.max_uses:
+                    return Response({
+                        'success': False, 'code': 'coupon_exhausted',
+                        'message': 'نفدت كمية هذا الكوبون'
+                    }, status=status.HTTP_400_BAD_REQUEST)
+                CouponCollection.objects.create(user=request.user, coupon=coupon,
+                                                phone=request.user.phone or '')
         return Response({
             'success': True,
             'message': 'تم جمع الكوبون',
@@ -9384,7 +9688,9 @@ class AdminWithdrawalViewSet(viewsets.ReadOnlyModelViewSet):
     """Admin reviews and approves/rejects withdrawals."""
     queryset = WithdrawalRequest.objects.all().order_by('-created_at')
     serializer_class = WithdrawalRequestSerializer
-    permission_classes = [IsAdminUser]
+    # Approving a withdrawal pays money out: the finance permission the
+    # admin console asks for, not any staff login.
+    permission_classes = [staff_permission('change_withdrawalrequest')]
     filter_backends = [DjangoFilterBackend]
     filterset_fields = ['status']
 

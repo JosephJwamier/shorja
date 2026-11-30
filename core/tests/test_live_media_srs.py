@@ -8,6 +8,7 @@ from urllib.parse import parse_qs
 import pytest
 from django.core.cache import cache
 from django.urls import reverse
+from django.utils import timezone
 from rest_framework.test import APIClient
 
 from core import live_hooks
@@ -685,3 +686,86 @@ def test_the_hook_is_not_redirected_to_https(settings, client):
     assert response.status_code != 301, 'الخطّاف أُعيد توجيهه إلى HTTPS'
     assert response.status_code == 200
     assert response.data == {'code': 1}
+
+
+# ---- a seller whose video stops and does not come back
+
+def _left(session):
+    session.refresh_from_db()
+    return session.publisher_left_at
+
+
+def test_a_stopped_stream_is_noted_and_a_return_clears_it():
+    session, owner = make_session()
+    token = make_stream_token(session.stream_name, ROLE_PUBLISHER, 600, user_id=owner.id)
+    assert hook('on_unpublish', session.stream_name, token).status_code == 200
+    assert _left(session) is not None
+    assert hook('on_publish', session.stream_name, token).status_code == 200
+    assert _left(session) is None
+
+
+def test_no_orders_while_the_seller_is_away():
+    from core.models import LiveSession, User
+    session, _ = make_session()
+    LiveSession.objects.filter(pk=session.pk).update(publisher_left_at=timezone.now())
+    buyer = User.objects.create_user(username='away_buyer', password='x')
+    c = APIClient()
+    c.force_authenticate(user=buyer)
+    x = c.post(f'/api/live-sessions/{session.id}/reserve/', {}, format='multipart')
+    assert x.status_code == 400 and x.data['code'] == 'seller_away'
+
+
+def test_a_stream_gone_past_the_grace_period_ends_by_itself():
+    from datetime import timedelta
+    from unittest.mock import patch
+    from core.models import LiveSession
+    from core.tasks import end_abandoned_live_sessions
+    gone, _ = make_session('gone_seller')
+    brief, _ = make_session('brief_seller')
+    LiveSession.objects.filter(pk=gone.pk).update(publisher_left_at=timezone.now() - timedelta(minutes=6))
+    LiveSession.objects.filter(pk=brief.pk).update(publisher_left_at=timezone.now() - timedelta(minutes=2))
+    with patch('core.services.live_media.disconnect'):
+        end_abandoned_live_sessions()
+    gone.refresh_from_db(); brief.refresh_from_db()
+    assert gone.status == 'ended' and brief.status == 'live'
+
+
+def test_viewers_hear_the_seller_left_and_came_back():
+    from unittest.mock import patch
+    session, owner = make_session('away_back')
+    token = make_stream_token(session.stream_name, ROLE_PUBLISHER, 600, user_id=owner.id)
+    with patch('core.consumers.broadcast_live_event') as told:
+        hook('on_unpublish', session.stream_name, token)
+        hook('on_publish', session.stream_name, token)
+    assert [c.args[1] for c in told.call_args_list] == ['seller_away', 'seller_back']
+
+
+def test_a_viewer_joining_while_the_seller_is_away_is_told():
+    from core.models import LiveSession, User
+    session, _ = make_session('away_join')
+    LiveSession.objects.filter(pk=session.pk).update(publisher_left_at=timezone.now())
+    c = APIClient()
+    c.force_authenticate(user=User.objects.create_user(username='joiner', password='x'))
+    assert c.get(f'/api/live-sessions/{session.id}/').data['seller_away'] is True
+
+
+# ---- the seller's summary after the stream
+
+def test_the_seller_gets_a_summary_and_nobody_else_does():
+    from datetime import timedelta
+    from core.models import LiveSession, StoreFollow, User
+    session, owner = make_session('sum_seller')
+    start = timezone.now() - timedelta(hours=1)
+    fan = User.objects.create_user(username='fan', password='x')
+    StoreFollow.objects.create(follower=fan, store=session.store)  # during the stream
+    LiveSession.objects.filter(pk=session.pk).update(
+        status='ended', started_at=start, ended_at=timezone.now(), peak_viewer_count=12)
+    c = APIClient()
+    c.force_authenticate(user=owner)
+    x = c.get(f'/api/live-sessions/{session.id}/summary/')
+    assert x.status_code == 200, x.data
+    d = x.data['data']
+    assert d['peak_viewer_count'] == 12 and d['new_followers'] == 1
+    assert 3500 <= d['duration_seconds'] <= 3700
+    c.force_authenticate(user=fan)
+    assert c.get(f'/api/live-sessions/{session.id}/summary/').status_code in (403, 404)

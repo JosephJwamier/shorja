@@ -191,6 +191,9 @@ REWARD_COUPON = {
     'amount': Decimal('5000.00'),
     'min_order_amount': Decimal('50000.00'),
     'days': 30,
+    # The platform pays these discounts (platform_funded): a fixed number,
+    # or fake accounts buying from their own store drain it.
+    'max_uses': 50,
 }
 
 
@@ -206,9 +209,12 @@ def grant_reward_coupon(store, *, by=None, amount=None, min_order_amount=None, d
     from ..models import StoreCoupon
 
     now = timezone.now()
-    if StoreCoupon.objects.filter(
+    # Not twice at once — but one every customer has already collected is
+    # spent, and must not hold the store's next one back for a month.
+    live = StoreCoupon.objects.filter(
         store=store, is_active=True, description__startswith='مكافأة',
-    ).filter(Q(expires_at__isnull=True) | Q(expires_at__gt=now)).exists():
+    ).filter(Q(expires_at__isnull=True) | Q(expires_at__gt=now))
+    if any(c.remaining() != 0 for c in live):
         return None
     amount = amount if amount is not None else REWARD_COUPON['amount']
     min_order = min_order_amount if min_order_amount is not None else REWARD_COUPON['min_order_amount']
@@ -220,5 +226,6 @@ def grant_reward_coupon(store, *, by=None, amount=None, min_order_amount=None, d
         store=store, code=code, amount=amount, min_order_amount=min_order,
         description='مكافأة من الشورجة لزبائن %s' % store.name,
         platform_funded=True,
+        max_uses=REWARD_COUPON['max_uses'],
         expires_at=now + timedelta(days=days),
     )

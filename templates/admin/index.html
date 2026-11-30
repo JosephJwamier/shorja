@@ -81,6 +81,15 @@
     </div>
 
     <div class="rounded-default border border-base-200 dark:border-base-700 bg-white dark:bg-base-800 p-5">
+      <div class="text-xs text-font-subtle-light dark:text-font-subtle-dark mb-1">دخل المنصة (30 يوم)</div>
+      <div class="text-2xl font-semibold">{{ dashboard.platform_income.net }}</div>
+      <div class="text-xs mt-1 text-font-subtle-light dark:text-font-subtle-dark">
+        عمولات {{ dashboard.platform_income.commission }} + تقسيط {{ dashboard.platform_income.installment_fee }}
+        − كوبونات {{ dashboard.platform_income.coupon_subsidy }} · الرصيد الآن {{ dashboard.platform_income.balance }}
+      </div>
+    </div>
+
+    <div class="rounded-default border border-base-200 dark:border-base-700 bg-white dark:bg-base-800 p-5">
       <div class="text-xs text-font-subtle-light dark:text-font-subtle-dark mb-1">عمولات المندوبين (30 يوم)</div>
       <div class="text-2xl font-semibold">{{ dashboard.commissions.total }}</div>
       <div class="text-xs mt-1 text-font-subtle-light dark:text-font-subtle-dark">{{ dashboard.commissions.count }} عملية</div>

@@ -13,6 +13,7 @@ from rest_framework.test import APIClient
 
 from core.models import User, WithdrawalRequest, get_or_create_wallet
 from core.services.withdrawals import WithdrawalReviewError, approve_withdrawal, reject_withdrawal
+from core.tests.staff_perms import grant
 
 pytestmark = pytest.mark.django_db
 
@@ -123,6 +124,7 @@ def test_reject_rejects_already_reviewed_withdrawal():
 def test_drf_approve_endpoint_moves_money():
     user = make_user('wd_user6')
     staff = User.objects.create_user(username='wd_staff6', password='x', is_staff=True)
+    grant(staff, 'change_withdrawalrequest', 'view_withdrawalrequest')
     withdrawal = make_pending_withdrawal(user, Decimal('25'))
 
     client = APIClient()
@@ -138,6 +140,7 @@ def test_drf_approve_endpoint_moves_money():
 def test_drf_approve_endpoint_returns_400_for_already_reviewed():
     user = make_user('wd_user7')
     staff = User.objects.create_user(username='wd_staff7', password='x', is_staff=True)
+    grant(staff, 'change_withdrawalrequest', 'view_withdrawalrequest')
     withdrawal = make_pending_withdrawal(user, Decimal('10'))
     withdrawal.status = 'approved'
     withdrawal.save(update_fields=['status'])
@@ -153,6 +156,7 @@ def test_drf_approve_endpoint_returns_400_for_already_reviewed():
 def test_drf_reject_endpoint_releases_funds():
     user = make_user('wd_user8')
     staff = User.objects.create_user(username='wd_staff8', password='x', is_staff=True)
+    grant(staff, 'change_withdrawalrequest', 'view_withdrawalrequest')
     withdrawal = make_pending_withdrawal(user, Decimal('35'))
 
     client = APIClient()

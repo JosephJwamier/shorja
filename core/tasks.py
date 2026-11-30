@@ -351,6 +351,31 @@ def cleanup_orphaned_reel_uploads():
 
 
 @shared_task
+def end_abandoned_live_sessions():
+    """Ends a live session whose seller's video stopped and did not come back
+    within LIVE_PUBLISHER_GRACE_MINUTES: a dead phone, a crashed app. Until
+    then it stays live, so a weak connection does not end a broadcast."""
+    from django.conf import settings
+    from .models import LiveSession
+    from .live_utils import end_live_session
+
+    cutoff = timezone.now() - timedelta(minutes=getattr(settings, 'LIVE_PUBLISHER_GRACE_MINUTES', 5))
+    ended = 0
+    for session in LiveSession.objects.filter(status='live', publisher_left_at__lte=cutoff):
+        try:
+            with transaction.atomic():
+                locked = LiveSession.objects.select_for_update().get(pk=session.pk)
+                if locked.status != 'live' or locked.publisher_left_at is None \
+                        or locked.publisher_left_at > cutoff:
+                    continue  # back, or ended, since the list was read
+                end_live_session(locked, reason='publisher_gone')
+            ended += 1
+        except Exception as e:
+            logger.error(f"Error ending abandoned live session {session.id}: {e}")
+    return f"Ended {ended} abandoned live sessions"
+
+
+@shared_task
 def auto_end_stale_live_sessions():
     """
     Safety net for a broadcast the owner never explicitly ended (app crash,

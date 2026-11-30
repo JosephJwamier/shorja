@@ -397,16 +397,26 @@ def notify_reservation_completed(reservation):
     )
 
 
+SELLER_BID_PUSH_EVERY = 30 * 60  # seconds
+
+
 def notify_new_bid(auction, bid, previous_bid=None):
     """A bid landed: the seller is told, and so is whoever it just overtook —
     the one who has a reason to bid again. Pushes, which the app receives;
     place_bid's socket notices reach only a screen that is open on the auction.
     `previous_bid` is the bid that was winning before this one."""
+    from django.core.cache import cache
     item_title = bidi_isolate(auction.item.title)
-    notify_push(
-        auction.item.owner, f"مزايدة جديدة: {item_title}",
-        f'{bidi_isolate(bid.bidder.username)} زايد بمبلغ {bid.amount:,.0f} د.ع على "{item_title}"',
-        data={'type': 'new_bid', 'auction_id': str(auction.id), 'bid_amount': str(bid.amount)})
+    # A busy auction is a hundred bids: one push each and the seller mutes
+    # the app, and with it the news that matters (orders, money).
+    if cache.add(f'new-bid-push:{auction.id}', 1, SELLER_BID_PUSH_EVERY):
+        count = auction.bids.count()
+        body = (f'{bidi_isolate(bid.bidder.username)} زايد بمبلغ {bid.amount:,.0f} د.ع على "{item_title}"'
+                if count <= 1 else
+                f'{count} مزايدة على "{item_title}" — الأعلى الآن {bid.amount:,.0f} د.ع')
+        notify_push(
+            auction.item.owner, f"مزايدة جديدة: {item_title}", body,
+            data={'type': 'new_bid', 'auction_id': str(auction.id), 'bid_amount': str(bid.amount)})
     if previous_bid is not None and previous_bid.bidder_id != bid.bidder_id:
         notify_push(
             previous_bid.bidder, f"تم تجاوز مزايدتك: {item_title}",
@@ -752,6 +762,26 @@ def notify_dispute_created(dispute):
     for admin_email in getattr(settings, 'ADMIN_EMAILS', []):
         NotificationService.send_email(admin_email, admin_subject, admin_message)
 
+    # The email above is off on this platform; these are what arrive.
+    notify_push(
+        dispute.defendant, 'فُتح نزاع على طلبك',
+        f'فتح {bidi_isolate(dispute.complainant.username)} نزاعاً على "{item_title}"، '
+        'وأُوقف المبلغ حتى يُحسم. ردّ وأرفق صورك من صفحة النزاع.',
+        data={'type': 'dispute_created', 'dispute_id': str(dispute.pk)})
+    tell_staff('change_dispute', 'نزاع جديد',
+               f'{bidi_isolate(dispute.complainant.username)} ضد {bidi_isolate(dispute.defendant.username)}: '
+               f'"{item_title}"', {'type': 'general', 'dispute_id': str(dispute.pk)})
+
+
+def tell_staff(permission, title, body, data):
+    """Pushes whoever may act on it: the superusers and the staff whose
+    groups hold `permission` (a codename such as 'change_dispute')."""
+    from django.db.models import Q
+    from .models import User
+    for person in User.objects.filter(is_active=True, is_staff=True).filter(
+            Q(is_superuser=True) | Q(groups__permissions__codename=permission)).distinct():
+        notify_push(person, title, body, data=data)
+
 
 _REPORT_TARGET_LABELS_AR = {'item': 'منتج', 'store': 'متجر', 'user': 'مستخدم', 'reel': 'ريل'}
 
@@ -776,6 +806,8 @@ def notify_report_submitted(report):
 
     for admin_email in getattr(settings, 'ADMIN_EMAILS', []):
         NotificationService.send_email(admin_email, admin_subject, admin_message)
+    tell_staff('change_report', admin_subject, 'بلاغ ينتظر المراجعة في لوحة الإدارة.',
+               {'type': 'general', 'report_id': str(report.pk)})
 
 
 def notify_report_reviewed(report):
@@ -1066,6 +1098,7 @@ def send_bulk_notification(user_ids, subject, message, notification_type='email'
 # والمزادات. العتبات تجعل الإشعار خبراً ("وصل ريلك إلى 100 إعجاب")
 # لا ضجيجاً، وتُشتقّ من likes_count بلا حالة إضافية تُخزَّن.
 REEL_LIKE_MILESTONES = (1, 10, 50, 100, 500, 1000, 5000)
+REEL_MILESTONE_REMEMBER_SECONDS = 90 * 24 * 3600
 
 
 def notify_reel_liked(reel, liker):
@@ -1075,6 +1108,13 @@ def notify_reel_liked(reel, liker):
     if owner is None or owner.pk == liker.pk:
         return
     if reel.likes_count not in REEL_LIKE_MILESTONES:
+        return
+    # Each milestone once per reel. Unlike-then-like walks the counter back
+    # over the same number, and every pass used to push "أعجب فلان بريلك"
+    # again: a toy anyone could use to spam a seller's phone.
+    from django.core.cache import cache
+    if not cache.add(f'reel-like-milestone:{reel.id}:{reel.likes_count}', 1,
+                     timeout=REEL_MILESTONE_REMEMBER_SECONDS):
         return
 
     if reel.likes_count == 1:

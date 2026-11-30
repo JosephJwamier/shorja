@@ -254,7 +254,7 @@ def coupon_subsidy_due(reservation):
     collection = reservation.applied_coupon
     if collection is None or not collection.coupon.platform_funded:
         return Decimal('0.00')
-    return reservation.coupon_discount or Decimal('0.00')
+    return min(reservation.coupon_discount or Decimal('0.00'), collection.coupon.amount)
 
 
 def pay_coupon_subsidy(reservation, scale=Decimal('1')):
