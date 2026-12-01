@@ -128,6 +128,10 @@ services:
     environment:
       FIREBASE_CREDENTIALS_PATH: /run/secrets/firebase-credentials.json
     command: celery -A balla worker -l info --concurrency=2
+    # monitor_tick يعمل هنا ويسأل SRS على المضيف عن البثوث (المنفذ 1985)،
+    # كما يسأله web عن قوائم HLS. بلا هذا السطر لا يُحلّ الاسم داخل العامل.
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     volumes:
       - media:/app/media
       - *firebase-key
