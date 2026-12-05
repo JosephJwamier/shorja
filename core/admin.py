@@ -127,10 +127,11 @@ class UserAdmin(DjangoUserAdmin, ExportActionMixin, ModelAdmin):
             'phone', 'phone_verified', 'email_verified', 'identity_verified', 'topups_withdrawable',
             'trust_score', 'total_sales', 'total_purchases', 'admin_notes',
         )}),
+        ('الملف الشخصي', {'fields': ('gender', 'date_of_birth')}),
     )
     readonly_fields = DjangoUserAdmin.readonly_fields + ('trust_score', 'total_sales', 'total_purchases')
     list_display = DjangoUserAdmin.list_display + ('is_active', 'identity_verified')
-    list_filter = DjangoUserAdmin.list_filter + ('identity_verified', 'phone_verified')
+    list_filter = DjangoUserAdmin.list_filter + ('identity_verified', 'phone_verified', 'gender')
     actions = [
         'verify_identity_action', 'reactivate_users_action', 'suspend_users_action',
         'send_notification_action',
@@ -424,17 +425,19 @@ class RepresentativeAdmin(ModelAdmin):
 
 @admin.register(Category)
 class CategoryAdmin(ModelAdmin):
-    list_display = ('thumbnail', 'name_ar', 'name', 'parent', 'commission_percent',
+    list_display = ('thumbnail', 'name_ar', 'name', 'parent', 'audience', 'commission_percent',
                     'effective_commission', 'order', 'is_active')
     list_display_links = ('name_ar', 'name')
-    list_editable = ('commission_percent', 'order', 'is_active')
+    # الجمهور يُحرَّر من القائمة: وسم التصنيفات الرجالية والنسائية عمل دفعة
+    # واحدة، وفتح كل تصنيف لتغيير حقل واحد يجعله لا يُنجز.
+    list_editable = ('audience', 'commission_percent', 'order', 'is_active')
 
     @admin.display(description='العمولة الفعلية %')
     def effective_commission(self, obj):
         # What a sale in this category is actually charged today — the row's
         # own rate, an ancestor's, or the platform default.
         return obj.effective_commission_percent()
-    list_filter = ('is_active',)
+    list_filter = ('is_active', 'audience')
     search_fields = ('name', 'name_ar', 'slug')
     autocomplete_fields = ('parent',)
     prepopulated_fields = {'slug': ('name',)}
@@ -478,9 +481,10 @@ class ItemVariantInline(TabularInline):
 @admin.register(Item)
 class ItemAdmin(ModelAdmin):
     list_display = ('title', 'owner', 'category', 'status', 'condition', 'quantity', 'warranty_days', 'sold_count', 'rating', 'created_at')
-    list_filter = ('status', 'condition', 'category', 'is_daily_deal')
+    list_filter = ('status', 'condition', 'category', 'is_daily_deal', 'ships_from_abroad')
     search_fields = ('title', 'name_ar', 'owner__username')
-    raw_id_fields = ('owner', 'current_holder', 'current_location', 'category')
+    raw_id_fields = ('owner', 'current_holder', 'current_location', 'category',
+                     'abroad_receiving_location')
     list_select_related = ('owner', 'category')
     inlines = [ItemVariantInline, ItemImageInline]
     readonly_fields = ('quantity',)
@@ -662,8 +666,17 @@ class StorageFeePaymentAdmin(ModelAdmin):
 @admin.register(Reservation)
 class ReservationAdmin(ExportActionMixin, ModelAdmin):
     list_display = ('id', 'item', 'buyer', 'quantity', 'total_price', 'status', 'is_deposit_only', 'warranty_days', 'reserved_at', 'expires_at')
-    list_filter = ('status', 'is_deposit_only')
-    search_fields = ('item__title', 'buyer__username')
+    # ships_from_abroad: شاشة المراقبة تربط «طلبات من الخارج تجاوزت موعدها» به.
+    list_filter = ('status', 'is_deposit_only', 'ships_from_abroad')
+    search_fields = ('item__title', 'buyer__username', 'abroad_tracking_number')
+    # حقول الشحن من الخارج editable=False (لكل منها إجراء محروس في التطبيق)،
+    # فتُعرض هنا للقراءة: في النزاع يحتاج الموظف رقم التتبع وتاريخ موافقة
+    # المشتري على المدة.
+    readonly_fields = (
+        'ships_from_abroad', 'origin_country', 'abroad_min_days', 'abroad_max_days',
+        'abroad_terms_accepted_at', 'abroad_due_at', 'abroad_shipped_at',
+        'abroad_tracking_number', 'abroad_carrier', 'abroad_arrived_at', 'abroad_notices',
+    )
     raw_id_fields = (
         'item', 'buyer', 'representative', 'representative_assignment',
         'related_transfer', 'delivery_location', 'applied_coupon',
@@ -1287,8 +1300,10 @@ class DeliveryCompanyAdmin(ModelAdmin):
 
 @admin.register(DeliveryBatch)
 class DeliveryBatchAdmin(ModelAdmin):
-    """Created only via ReservationViewSet.send_to_delivery_batch (see
-    delivery_utils.combine_deliveries) — a manual add here wouldn't have
+    """Created only when a seller sends orders to delivery — merged on their
+    own by ReservationViewSet.send_to_delivery (views.send_with_siblings), or
+    picked by hand by older apps through send_to_delivery_batch; both end in
+    delivery_utils.combine_deliveries — a manual add here wouldn't have
     any real delivery orders to tag as one trip."""
     list_display = ('id', 'buyer', 'delivery_location', 'company', 'combined_fee', 'order_count', 'created_at')
     list_filter = ('company',)

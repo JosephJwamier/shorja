@@ -91,7 +91,7 @@ def test_topup_is_money_in_from_the_card():
                                amount=Decimal('70000'), status='completed')
     e = only(entries_of(user), 'topup')
     assert e['direction'] == 'in'
-    assert e['from'] == 'بطاقة (القاصة)' and e['to'] == 'المحفظة'
+    assert e['from'] == 'بطاقة ماستركارد' and e['to'] == 'المحفظة'
     assert e['amount'] == '70000.00'
 
 

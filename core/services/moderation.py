@@ -33,7 +33,7 @@ def suspend_user(user, *, reason, actor):
     username/email — unlike the self-service account-deletion flow, this
     is meant to be reversible and the account should stay recognizable."""
     if not reason or not reason.strip():
-        raise ValueError('Suspending a user requires a reason')
+        raise ValueError('اكتب سبب إيقاف المستخدم')
 
     user.is_active = False
     user.admin_notes = _append_note(user.admin_notes, actor, 'تعليق الحساب', reason)
@@ -56,7 +56,7 @@ def archive_item(item, *, reason, actor):
     status a seller reaches by archiving their own item, so nothing else
     needs to special-case an admin-archived item."""
     if not reason or not reason.strip():
-        raise ValueError('Archiving an item requires a reason')
+        raise ValueError('اكتب سبب حذف المنتج')
 
     item.status = 'archived'
     item.admin_notes = _append_note(item.admin_notes, actor, 'أرشفة المنتج', reason)
@@ -69,7 +69,7 @@ def archive_reel(reel, *, reason, actor):
     as archive_item(), and the same soft-delete path ReelViewSet.destroy()
     uses when a store owner removes their own reel."""
     if not reason or not reason.strip():
-        raise ValueError('Archiving a reel requires a reason')
+        raise ValueError('اكتب سبب حذف المقطع')
 
     reel.status = 'archived'
     reel.admin_notes = _append_note(reel.admin_notes, actor, 'أرشفة الريل', reason)

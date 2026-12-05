@@ -4,29 +4,33 @@ from django.utils import translation
 
 class AdminLocaleMiddleware:
     """
-    Activates Arabic for the admin panel and its login/2FA pages only, so
-    django-unfold renders dir="rtl" and Django's own admin chrome strings
-    ("Add", "Delete", "Log out", ...) come out in Arabic. Left off the API
-    on purpose — DRF error strings and any other Django-generated text the
-    Flutter app parses need to stay on LANGUAGE_CODE (English).
+    Arabic for the admin panel (and its login/2FA pages) and for the API.
+
+    The admin needs it so django-unfold renders dir="rtl" and Django's own
+    chrome ("Add", "Delete", "Log out", ...) comes out in Arabic.
+
+    The API needs it because the app shows the server's error text as it is:
+    DRF's own messages ("This field is required.", "A valid integer is
+    required.", the throttle and permission messages) and Django's password
+    validators used to reach the user in English. The app branches on the
+    `code` fields, never on this text, so changing its language is safe.
+
+    Everything else stays on LANGUAGE_CODE.
     """
 
     ADMIN_ADJACENT_PREFIXES = ('/account/',)
+    API_PREFIX = '/api/'
 
     def __init__(self, get_response):
         self.get_response = get_response
 
     def __call__(self, request):
         admin_prefix = f'/{settings.ADMIN_URL_PATH}'
-        is_admin_request = request.path.startswith(admin_prefix) or request.path.startswith(
-            self.ADMIN_ADJACENT_PREFIXES
+        arabic = request.path.startswith(
+            (admin_prefix, self.API_PREFIX) + self.ADMIN_ADJACENT_PREFIXES
         )
 
-        if is_admin_request:
-            translation.activate('ar')
-        else:
-            translation.activate(settings.LANGUAGE_CODE)
-
+        translation.activate('ar' if arabic else settings.LANGUAGE_CODE)
         try:
             response = self.get_response(request)
         finally:

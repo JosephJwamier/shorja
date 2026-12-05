@@ -65,13 +65,13 @@ class TestRegistration:
 
     def test_signup_response_asks_for_phone_not_email_when_no_email(self, client):
         r = client.post(reverse('register'), signup_payload(), format='json')
-        assert 'phone' in r.data['message'].lower()
+        assert 'هاتفك' in r.data['message']
 
     def test_signup_with_email_still_asks_to_verify_it(self, client):
         r = client.post(reverse('register'),
                         signup_payload(email='ali@example.com'), format='json')
         assert r.status_code == 201, r.data
-        assert 'email' in r.data['message'].lower()
+        assert 'بريدك' in r.data['message']
 
     def test_signup_without_phone_is_rejected(self, client):
         body = signup_payload()

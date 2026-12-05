@@ -56,6 +56,13 @@ class User(AbstractUser):
     avatar = models.ImageField(upload_to='avatars/', validators=[validate_image], null=True, blank=True)
     bio = models.TextField(max_length=500, blank=True)
     date_of_birth = models.DateField(null=True, blank=True)
+    # يُسأل عند التسجيل ويُعدَّل من إعدادات الحساب. فارغ لمن سجّل قبل
+    # وجوده ولمن لم يُجب، وكل شيء يعمل بدونه. لا يُعرض لغير صاحبه.
+    #
+    # يُستعمل في الترتيب فقط (services.home_ranking): ما صُنع للجنس الآخر
+    # يتأخّر ولا يُخفى، ومن لا اهتمامات له بعد يبدأ بما يهتمّ به أمثاله.
+    GENDER_CHOICES = [('male', 'ذكر'), ('female', 'أنثى')]
+    gender = models.CharField(max_length=6, choices=GENDER_CHOICES, blank=True, default='')
     # Updated from ChatConsumer on connect/disconnect — see
     # is_user_present_in_chat() for the live "online now" signal this backs.
     last_seen_at = models.DateTimeField(null=True, blank=True)
@@ -111,7 +118,7 @@ class User(AbstractUser):
         if self.phone:
             canonical = to_e164(self.phone)
             if not canonical:
-                raise ValueError(f'Unparseable Iraqi mobile number: {self.phone!r}')
+                raise ValueError(f'رقم الهاتف العراقي غير صحيح: {self.phone!r}')
             self.phone = canonical
         else:
             self.phone = None
@@ -378,6 +385,13 @@ class Category(models.Model):
         validators=[MinValueValidator(0), MaxValueValidator(100)],
         help_text='نسبة عمولة المنصّة من البائع (%)؛ فارغ = ترث من الفئة الأم أو الافتراضي',
     )
+    # لمن صُنعت بضاعة هذا التصنيف. «للجميع» يرث من الأب، فيكفي وسم
+    # «ملابس نسائية» لتتبعها كل فروعها. تقرؤه effective_audience().
+    AUDIENCE_CHOICES = [('all', 'للجميع'), ('men', 'رجالي'), ('women', 'نسائي')]
+    audience = models.CharField(
+        max_length=6, choices=AUDIENCE_CHOICES, default='all',
+        help_text='لمن تُعرض أولاً: رجالي يتأخّر عند النساء ونسائي عند الرجال (لا يُخفى)',
+    )
 
     class Meta:
         verbose_name = 'تصنيف'
@@ -397,6 +411,16 @@ class Category(models.Model):
                 return node.commission_percent
             node, seen = node.parent, seen + 1
         return Decimal(str(getattr(settings, 'PLATFORM_COMMISSION_PERCENT', '0')))
+
+    def effective_audience(self):
+        """'men', 'women' or 'all': this category's own, else the nearest
+        ancestor that says. Same walk as effective_commission_percent."""
+        node, seen = self, 0
+        while node is not None and seen < 10:
+            if node.audience != 'all':
+                return node.audience
+            node, seen = node.parent, seen + 1
+        return 'all'
 
 
 class UserCategoryAffinity(models.Model):
@@ -433,9 +457,16 @@ def record_interest(user, category, weight=1):
         UserCategoryAffinity.objects.filter(pk=affinity.pk).update(score=models.F('score') + weight)
     # «مقترح لك» is cached per user: drop it so the next home load reflects
     # what they just did, not what they did half an hour ago.
+    forget_home_ranking(user)
+
+
+def forget_home_ranking(user):
+    """Drop this person's cached home orderings («مقترح لك» and «اكتشف
+    المزيد»): after a new interest, or after they set their gender."""
     try:
         from django.core.cache import cache
-        cache.delete(f'recommended_listing_ids:{user.id}')
+        cache.delete_many([f'recommended_listing_ids:{user.id}',
+                           f'discover_listing_ids:{user.id}'])
     except Exception:
         pass
 
@@ -532,6 +563,25 @@ class Item(models.Model):
         default=7,
         validators=[MinValueValidator(1), MaxValueValidator(365)],
         help_text='مدة الضمان بالأيام قبل تحرير الدفعة المحجوزة تلقائياً للبائع (ما لم يوافق المشتري أو يُفتح نزاع). الحد الأدنى يوم واحد — انظر Reservation.can_release_payment.'
+    )
+
+    # «يُشحن من الخارج» — طلب مسبق. البضاعة ليست في العراق بعد: يطلبها
+    # البائع من المصنع بعد أن يدفع المشتري، فتصل نقطة استلامه في العراق
+    # (وكيل أو مستودع)، ومن هناك تأخذها شركة التوصيل كأي طلب عادي.
+    #
+    # المدة مدى لا رقم: «20–45 يوماً» صادقة، و«30 يوماً» وعدٌ يُكسر غالباً.
+    # والحد الأعلى هو الوعد الذي يُحاسَب عليه البائع: بعده بمهلة
+    # ABROAD_LATE_GRACE_DAYS يحق للمشتري الإلغاء واسترداد ماله كاملاً
+    # (Reservation.abroad_is_late).
+    ships_from_abroad = models.BooleanField(default=False)
+    origin_country = models.CharField(max_length=40, blank=True)
+    abroad_min_days = models.PositiveSmallIntegerField(null=True, blank=True)
+    abroad_max_days = models.PositiveSmallIntegerField(null=True, blank=True)
+    # حيث تصل البضاعة داخل العراق، ومنها يستلمها المندوب. عنوان من عناوين
+    # البائع لا نص حر: سعر التوصيل يُحسب من محافظته (delivery_utils.resolve_pickup).
+    abroad_receiving_location = models.ForeignKey(
+        Location, on_delete=models.SET_NULL, null=True, blank=True,
+        related_name='abroad_items_received',
     )
 
     # Home screen metrics
@@ -706,7 +756,7 @@ class ItemVariant(models.Model):
         so a caller can never overdraw by racing another buyer — call this on
         a `select_for_update()`-locked row inside the caller's transaction."""
         if qty > self.quantity:
-            raise ValueError("Insufficient stock. Only %d available" % self.quantity)
+            raise ValueError("الكمية غير كافية، المتوفر %d فقط" % self.quantity)
         self.quantity -= qty
         self.save(update_fields=['quantity'])
         self.item.sync_stock_from_variants()
@@ -770,7 +820,7 @@ class FixedPriceListing(models.Model):
     def clean(self):
         from django.core.exceptions import ValidationError
         if self.original_price is not None and self.price is not None and self.price >= self.original_price:
-            raise ValidationError({'price': 'Price must be lower than the original price when a discount is set.'})
+            raise ValidationError({'price': 'يجب أن يكون السعر أقل من السعر الأصلي عند وضع خصم'})
 
     def save(self, *args, **kwargs):
         self.deposit_amount = (self.price * self.deposit_percentage) / 100
@@ -1043,23 +1093,23 @@ class ItemTransfer(models.Model):
         from .wallet_utils import check_amount, debit_balance, credit_earnings
 
         if self.status != 'pending':
-            raise ValueError("Only pending agreements can be activated")
+            raise ValueError("لا يُفعَّل إلا اتفاق ما زال بانتظار الموافقة")
 
         item = self.item
         if item.status == 'archived' or not self.to_user.is_active:
             raise ValueError('لم تعد هذه الاتفاقية متاحة')
         fixed_listing = getattr(item, 'fixed_listing', None)
         if not fixed_listing or not fixed_listing.price or fixed_listing.price <= 0:
-            raise ValueError("Item has no fixed price listing")
+            raise ValueError("هذا المنتج ليس له سعر بيع")
 
         # Stock comes off one specific combination. A transfer that named no
         # variant (legacy, or a plain item) resolves to the default one.
         variant = self.variant or item.default_variant
         if variant is None:
-            raise ValueError("Item has no sellable variant")
+            raise ValueError("لا يوجد نوع متاح للبيع من هذا المنتج")
         variant = ItemVariant.objects.select_for_update().get(pk=variant.pk)
         if self.quantity > variant.quantity:
-            raise ValueError(f"Insufficient stock. Only {variant.quantity} available")
+            raise ValueError(f"الكمية غير كافية، المتوفر {variant.quantity} فقط")
 
         # The price the reseller saw when asking (frozen by create_agreement),
         # not the one on the listing now: the owner could raise it between the
@@ -1271,6 +1321,10 @@ class Reservation(models.Model):
     # here the buyer cannot cancel alone, and the warranty clock runs as if
     # it had been delivered (see received_at).
     handed_over_at = models.DateTimeField(null=True, blank=True, editable=False)
+    # البائع فصل هذا الطلب عن بقية طلبات المشتري نفسه من متجره: يُرسل
+    # للتوصيل وحده، برحلته وأجرته. الافتراضي الدمج — انظر
+    # delivery_utils.merge_key.
+    ship_separately = models.BooleanField(default=False, editable=False)
     # The order came back (refund or cancel) after an in-person hand-over:
     # the piece is with the buyer, so stock waits for the seller to say it is
     # back on the shelf (ReservationViewSet.goods_returned).
@@ -1407,6 +1461,27 @@ class Reservation(models.Model):
         help_text='Client-captured frame of the live video at the moment of reservation'
     )
 
+    # ── طلب من الخارج ────────────────────────────────────────────────
+    # شروط المنتج كما كانت لحظة الحجز (انظر save): البائع قد يغيّر المدة
+    # بعد ذلك، والمشتري وافق على هذه.
+    ships_from_abroad = models.BooleanField(default=False, editable=False)
+    origin_country = models.CharField(max_length=40, blank=True, editable=False)
+    abroad_min_days = models.PositiveSmallIntegerField(null=True, blank=True, editable=False)
+    abroad_max_days = models.PositiveSmallIntegerField(null=True, blank=True, editable=False)
+    # متى أشّر المشتري «أعرف أن هذا طلب مسبق يصل خلال…». دليل في أي نزاع
+    # على أن المدة لم تكن مفاجأة.
+    abroad_terms_accepted_at = models.DateTimeField(null=True, blank=True, editable=False)
+    # الدفع + أقصى مدة: آخر يوم وعد به البائع. حقل لا خاصية لأن شاشة
+    # المراقبة تفرز عليه (monitoring/ops.py).
+    abroad_due_at = models.DateTimeField(null=True, blank=True, editable=False, db_index=True)
+    abroad_shipped_at = models.DateTimeField(null=True, blank=True, editable=False)
+    abroad_tracking_number = models.CharField(max_length=64, blank=True, editable=False)
+    abroad_carrier = models.CharField(max_length=60, blank=True, editable=False)
+    abroad_arrived_at = models.DateTimeField(null=True, blank=True, editable=False)
+    # أيّ تنبيهات الشحن خرجت: {'ship_reminder': iso, ...}. قاموس لا عمود لكل
+    # تنبيه — أربعة أعمدة تواريخ لا يُستعلم عنها إلا من مهمة واحدة.
+    abroad_notices = models.JSONField(default=dict, blank=True, editable=False)
+
     def is_expired(self):
         return timezone.now() > self.expires_at and self.status == 'pending'
 
@@ -1454,6 +1529,13 @@ class Reservation(models.Model):
         # the seller's agreement opens a cancel (and its refund).
         if self.handed_over_at:
             return self.seller_cancellation_approved
+        # طلب من الخارج مدفوع: مهلة الساعتين لا معنى لها هنا. الإلغاء مجاني
+        # حتى يسجّل البائع الشحن برقم تتبع؛ بعده لا يُلغى إلا إن تجاوز
+        # الطلب وعد البائع بمهلة السماح، أو وافق البائع.
+        if self.ships_from_abroad and self.status == 'completed':
+            if not self.abroad_shipped_at:
+                return True
+            return self.abroad_is_late() or self.seller_cancellation_approved
         time_since_reservation = timezone.now() - self.reserved_at
         within_two_hours = time_since_reservation.total_seconds() <= 7200  # 2 hours
         return within_two_hours or self.seller_cancellation_approved
@@ -1464,6 +1546,9 @@ class Reservation(models.Model):
             return 'يُسلَّم الطلب المدفوع الذي لم تُحرَّر دفعته فقط'
         if self.handed_over_at:
             return 'سُجّل تسليم هذا الطلب مسبقاً'
+        abroad = self.abroad_dispatch_refusal()
+        if abroad:
+            return abroad
         if self.is_deposit_only:
             # The rest is cash at the door; only a courier's record says it
             # was collected (see approve_and_release_payment).
@@ -1508,15 +1593,86 @@ class Reservation(models.Model):
                          and o.status in ('delivered', 'confirmed')), default=None)
         return delivered or self.handed_over_at
 
+    # ── طلب من الخارج ────────────────────────────────────────────────
+
+    @property
+    def abroad_ship_by(self):
+        """آخر يوم متوقَّع لأن يسجّل البائع الشحن. بعده يُنبَّه الطرفان؛
+        والإلغاء قبل الشحن مجاني أصلاً في أي وقت."""
+        if not (self.ships_from_abroad and self.completed_at):
+            return None
+        return self.completed_at + timedelta(days=settings.ABROAD_SHIP_DAYS)
+
+    @property
+    def abroad_refund_from(self):
+        """من متى يحق للمشتري الإلغاء والاسترداد ولو بعد الشحن: وعد البائع
+        (abroad_due_at) زائد مهلة السماح."""
+        if not self.abroad_due_at:
+            return None
+        return self.abroad_due_at + timedelta(days=settings.ABROAD_LATE_GRACE_DAYS)
+
+    def abroad_is_late(self, now=None):
+        """تجاوز الطلب وعد البائع ومهلته ولم يصل المشتري بعد."""
+        if not self.ships_from_abroad or self.status != 'completed' or self.received_at:
+            return False
+        refund_from = self.abroad_refund_from
+        return bool(refund_from and (now or timezone.now()) >= refund_from)
+
+    @property
+    def abroad_stage(self):
+        """أين الطلب في رحلته — ما يرسمه خط الطلب الزمني في التطبيق."""
+        if not self.ships_from_abroad:
+            return None
+        if self.status in ('cancelled', 'expired', 'refunded'):
+            return self.status
+        if self.received_at or self.status == 'confirmed':
+            return 'received'
+        if any(o.direction == 'outbound' and o.status not in ('cancelled', 'failed')
+               for o in self.delivery_orders.all()):
+            return 'with_courier'
+        if self.abroad_arrived_at:
+            return 'arrived'
+        if self.abroad_shipped_at:
+            return 'shipped'
+        if self.status == 'completed':
+            return 'awaiting_shipment'
+        return 'not_paid'
+
+    def abroad_dispatch_refusal(self):
+        """لماذا لا يُرسل هذا الطلب للتوصيل أو يُسلَّم بعد، أو None.
+
+        لا يغادر طلبٌ من الخارج نقطة الاستلام قبل أن يُسجَّل شحنه برقم
+        تتبع: رقم التتبع هو ما يملكه المشتري ليعرف أن بضاعته في الطريق،
+        وتسليمٌ بلا شحن مسجَّل يعني أن البضاعة كانت في العراق أصلاً —
+        فلا هي من الخارج ولا مدّتها مدّة طلب مسبق."""
+        if self.ships_from_abroad and not self.abroad_shipped_at:
+            return 'سجّل شحن الطلب من الخارج ورقم التتبع أولاً'
+        return None
+
     def save(self, *args, **kwargs):
-        # What was being sold, as it read when it was ordered: the seller may
-        # edit the product afterwards, and a dispute is about this.
-        if self._state.adding and not self.item_snapshot:
+        if self._state.adding:
             item = self.item
-            self.item_snapshot = {
-                **{f: getattr(item, f) for f in self.SNAPSHOT_FIELDS},
-                'images': [i.image.name for i in item.images.all()[:5]],
-            }
+            # What was being sold, as it read when it was ordered: the seller may
+            # edit the product afterwards, and a dispute is about this.
+            if not self.item_snapshot:
+                self.item_snapshot = {
+                    **{f: getattr(item, f) for f in self.SNAPSHOT_FIELDS},
+                    'images': [i.image.name for i in item.images.all()[:5]],
+                }
+            # وكذلك شروط الشحن من الخارج: يسري على الطلب ما وافق عليه المشتري.
+            if item.ships_from_abroad and not self.ships_from_abroad:
+                self.ships_from_abroad = True
+                self.origin_country = item.origin_country
+                self.abroad_min_days = item.abroad_min_days
+                self.abroad_max_days = item.abroad_max_days
+        # يُختم موعد الوصول عند الدفع، من أي مسار جاء الدفع (المحفظة،
+        # التقسيط…): كلها تحفظ completed_at، فالختم هنا لا في كل مسار.
+        if (self.ships_from_abroad and self.completed_at and self.abroad_due_at is None
+                and self.abroad_max_days):
+            self.abroad_due_at = self.completed_at + timedelta(days=self.abroad_max_days)
+            update_fields = kwargs.get('update_fields')
+            if update_fields is not None:
+                kwargs['update_fields'] = {*update_fields, 'abroad_due_at'}
         super().save(*args, **kwargs)
 
     SNAPSHOT_FIELDS = ('title', 'name_ar', 'description', 'condition')
@@ -2938,7 +3094,7 @@ class Wallet(models.Model):
         """Add money to balance. Atomic, row-locked. Call inside a transaction.atomic()."""
         amount = Decimal(str(amount))
         if amount <= 0:
-            raise ValueError("Credit amount must be positive")
+            raise ValueError("يجب أن يكون المبلغ أكبر من صفر")
         Wallet.objects.filter(pk=self.pk).update(balance=F('balance') + amount)
         self.refresh_from_db(fields=['balance'])
 
@@ -2946,12 +3102,12 @@ class Wallet(models.Model):
         """Remove money from balance. Checks available funds."""
         amount = Decimal(str(amount))
         if amount <= 0:
-            raise ValueError("Debit amount must be positive")
+            raise ValueError("يجب أن يكون المبلغ أكبر من صفر")
         # Re-read with a lock to avoid race conditions
         wallet = Wallet.objects.select_for_update().get(pk=self.pk)
         if wallet.available_balance < amount:
             raise ValueError(
-                f"Insufficient balance. Available: {wallet.available_balance}, requested: {amount}"
+                f"الرصيد غير كافٍ. المتاح: {wallet.available_balance}، المطلوب: {amount}"
             )
         Wallet.objects.filter(pk=self.pk).update(balance=F('balance') - amount)
         self.refresh_from_db(fields=['balance'])
@@ -2962,7 +3118,7 @@ class Wallet(models.Model):
         wallet = Wallet.objects.select_for_update().get(pk=self.pk)
         if wallet.available_balance < amount:
             raise ValueError(
-                f"Insufficient balance to hold. Available: {wallet.available_balance}, requested: {amount}"
+                f"الرصيد غير كافٍ للحجز. المتاح: {wallet.available_balance}، المطلوب: {amount}"
             )
         Wallet.objects.filter(pk=self.pk).update(held_balance=F('held_balance') + amount)
         self.refresh_from_db(fields=['held_balance'])

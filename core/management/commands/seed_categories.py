@@ -3,6 +3,15 @@ from django.utils.text import slugify
 from core.models import Category
 
 
+# Category.audience for a fresh database; existing ones were tagged by
+# migration 0111.
+AUDIENCE_BY_NAME = {
+    "Men's Clothing": "men",
+    "Women's Clothing": "women",
+    "Makeup": "women",
+}
+
+
 CATEGORIES = [
     {
         "name": "Electronics",
@@ -244,16 +253,21 @@ class Command(BaseCommand):
                     child_slug = f"{original_child_slug}-{suffix}"
                     suffix += 1
 
+                defaults = {
+                    "name_ar": child["name_ar"],
+                    "icon": child["icon"],
+                    "order": child["order"],
+                    "slug": child_slug,
+                    "is_active": True,
+                }
                 _, child_created = Category.objects.update_or_create(
                     name=child["name"],
                     parent=parent,
-                    defaults={
-                        "name_ar": child["name_ar"],
-                        "icon": child["icon"],
-                        "order": child["order"],
-                        "slug": child_slug,
-                        "is_active": True,
-                    },
+                    defaults=defaults,
+                    # Only when new: re-seeding must not undo what the admin
+                    # set since (same rule as migration 0111).
+                    create_defaults={**defaults,
+                                     "audience": AUDIENCE_BY_NAME.get(child["name"], "all")},
                 )
                 if child_created:
                     created_children += 1

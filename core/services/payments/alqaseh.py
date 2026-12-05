@@ -48,7 +48,10 @@ STATE_MAP = {
 
 class AlqasehProvider(PaymentProvider):
     name = "alqaseh"
-    label_ar = "بطاقة (القاصة)"
+    # What the customer sees in «اختر طريقة الدفع»: the card in their hand,
+    # not the gateway's name (القاصة stays in the privacy policy, which
+    # names the processor).
+    label_ar = "بطاقة ماستركارد"
     currencies = ("IQD",)
 
     def __init__(self, config=None):

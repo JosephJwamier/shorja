@@ -181,9 +181,8 @@ MIDDLEWARE = [
     'core.monitoring.middleware.MonitoringMiddleware',
     'corsheaders.middleware.CorsMiddleware',
     'django.contrib.sessions.middleware.SessionMiddleware',
-    # Forces Arabic/RTL for the admin + its login pages only — the API
-    # itself stays on LANGUAGE_CODE (English) so client-facing strings
-    # (e.g. DRF validation errors) don't change language under it.
+    # Arabic for the admin (RTL) and for /api/, so DRF's and Django's own
+    # error messages reach the app in Arabic (core/middleware.py).
     'core.middleware.AdminLocaleMiddleware',
     'django.middleware.common.CommonMiddleware',
     'django.middleware.csrf.CsrfViewMiddleware',
@@ -359,6 +358,13 @@ CELERY_BEAT_SCHEDULE = {
     'remind-sellers-to-hand-over': {
         'task': 'core.tasks.remind_sellers_to_hand_over',
         'schedule': crontab(hour='10,17', minute=0),
+    },
+
+    # تنبيهات الطلبات من الخارج: سجّل الشحن، تجاوز الوعد، صار الاسترداد
+    # متاحاً. مرّة يومياً تكفي — المهل بالأيام لا بالساعات.
+    'abroad-order-notices': {
+        'task': 'core.tasks.send_abroad_order_notices',
+        'schedule': crontab(hour=11, minute=0),
     },
 
     # شحنات المحفظة التي لم يصل خبرها من البوّابة
@@ -1229,6 +1235,20 @@ INSTALLMENT_ROUNDING_STEP = os.environ.get('INSTALLMENT_ROUNDING_STEP', '500')
 # =============================================================================
 # How long after the warranty ends a settled sale can still be disputed.
 DISPUTE_GRACE_DAYS = int(os.environ.get('DISPUTE_GRACE_DAYS', '3'))
+
+# =============================================================================
+# «يُشحن من الخارج» — الطلب المسبق
+# -----------------------------------------------------------------------------
+# كم يوماً بعد الدفع يُتوقَّع أن يسجّل البائع الشحن برقم تتبع. قبل الشحن
+# يلغي المشتري مجاناً في أي وقت؛ هذه المهلة لتنبيه الطرفين فقط.
+ABROAD_SHIP_DAYS = int(os.environ.get('ABROAD_SHIP_DAYS', '7'))
+# بعد أقصى مدة وعد بها البائع، كم يوماً قبل أن يحق للمشتري الاسترداد ولو
+# بعد الشحن. أسبوع: الجمارك والشحن الجوي يتأخّران أياماً، وطلب تأخّر يومين
+# عن وعده ليس احتيالاً.
+ABROAD_LATE_GRACE_DAYS = int(os.environ.get('ABROAD_LATE_GRACE_DAYS', '7'))
+# أطول مدة يقبلها المنتج. مال المشتري محجوز طوال المدة، وأربعة أشهر حدّ
+# الشحن البحري من الصين مع التخليص.
+ABROAD_MAX_DAYS = int(os.environ.get('ABROAD_MAX_DAYS', '120'))
 
 # Platform commission — what الشورجة keeps from each sale, taken from the
 # SELLER when escrow is released (never added on top of what the buyer pays).

@@ -120,7 +120,7 @@ class UserSerializer(serializers.ModelSerializer):
         fields = ['id', 'username', 'first_name', 'last_name', 'email', 'phone', 'trust_score',
                   'total_sales', 'total_purchases', 'email_verified',
                   'phone_verified', 'identity_verified', 'date_joined',
-                  'avatar', 'avatar_url', 'bio', 'date_of_birth', 'store_badges',
+                  'avatar', 'avatar_url', 'bio', 'date_of_birth', 'gender', 'store_badges',
                   'store_name']
         read_only_fields = ['trust_score', 'total_sales', 'total_purchases',
                             'email_verified', 'phone_verified', 'identity_verified',
@@ -172,7 +172,7 @@ class UserSerializer(serializers.ModelSerializer):
     # is nested read-only inside ~30 public views (items, stores, auctions,
     # chats, reviews...). A single GET /api/items/ used to return every
     # seller's email and phone to an anonymous caller.
-    _PRIVATE_FIELDS = ('email', 'phone', 'date_of_birth')
+    _PRIVATE_FIELDS = ('email', 'phone', 'date_of_birth', 'gender')
 
     def to_representation(self, instance):
         data = super().to_representation(instance)
@@ -212,7 +212,14 @@ class UserSerializer(serializers.ModelSerializer):
             # A first number is not a swap.
             if instance.phone:
                 instance.phone_changed_at = timezone.now()
-        return super().update(instance, validated_data)
+        gender_changed = ('gender' in validated_data
+                          and validated_data['gender'] != instance.gender)
+        user = super().update(instance, validated_data)
+        if gender_changed:
+            # The home page was ordered for who they were a minute ago.
+            from .models import forget_home_ranking
+            forget_home_ranking(user)
+        return user
 
 
 # NEW: Location Serializers
@@ -538,6 +545,78 @@ def apply_variant_set(item, variants):
     item.sync_stock_from_variants()
 
 
+def abroad_brief(item):
+    """What a card or product page needs to say «من الصين ✈ 20–45 يوماً».
+    None for an item that is already in Iraq."""
+    if not item.ships_from_abroad:
+        return None
+    return {
+        'country': item.origin_country,
+        'min_days': item.abroad_min_days,
+        'max_days': item.abroad_max_days,
+    }
+
+
+ABROAD_WRITE_KEYS = ('ships_from_abroad', 'origin_country', 'abroad_min_days',
+                     'abroad_max_days', 'abroad_receiving_location_id')
+
+
+def validate_abroad_terms(attrs, instance, owner):
+    """The «يُشحن من الخارج» fields, checked as a whole.
+
+    Shared by item create and edit. An edit that does not touch any of them
+    is left alone: a receiving address the seller later deleted must not
+    block renaming the product. Turning the flag off clears the rest, so an
+    item is never half-abroad. Turned on, every piece the buyer is shown or
+    the courier needs has to be there — a pre-order with no receiving point
+    in Iraq can be paid for and never delivered."""
+    if not any(k in attrs for k in ABROAD_WRITE_KEYS):
+        return attrs
+
+    def current(name):
+        if name in attrs:
+            return attrs[name]
+        return getattr(instance, name, None) if instance is not None else None
+
+    location_given = 'abroad_receiving_location_id' in attrs
+    location_id = attrs.pop('abroad_receiving_location_id', None)
+
+    if not current('ships_from_abroad'):
+        attrs.update(ships_from_abroad=False, origin_country='', abroad_min_days=None,
+                     abroad_max_days=None, abroad_receiving_location=None)
+        return attrs
+
+    errors = {}
+    if instance is not None and getattr(instance, 'auction_listing', None) is not None:
+        errors['ships_from_abroad'] = 'المنتج معروض بالمزاد، والمزاد لا يشمل الشحن من الخارج'
+
+    country = (current('origin_country') or '').strip()
+    if not country:
+        errors['origin_country'] = 'اختر البلد الذي يُشحن منه المنتج'
+
+    low, high = current('abroad_min_days'), current('abroad_max_days')
+    if not low or low < 1:
+        errors['abroad_min_days'] = 'أقل مدة للوصول يوم واحد على الأقل'
+    elif not high or high < low:
+        errors['abroad_max_days'] = 'أقصى مدة للوصول لا تكون أقل من أقل مدة'
+    elif high > settings.ABROAD_MAX_DAYS:
+        errors['abroad_max_days'] = 'أقصى مدة للوصول %d يوماً' % settings.ABROAD_MAX_DAYS
+
+    if location_given:
+        location = (Location.objects.filter(id=location_id, user=owner, is_active=True).first()
+                    if location_id else None)
+    else:
+        location = getattr(instance, 'abroad_receiving_location', None) if instance else None
+    if location is None or not location.is_active:
+        errors['abroad_receiving_location_id'] = 'اختر عنوان استلام البضاعة داخل العراق'
+
+    if errors:
+        raise serializers.ValidationError(errors)
+    attrs.update(ships_from_abroad=True, origin_country=country,
+                 abroad_receiving_location=location)
+    return attrs
+
+
 class ItemListSerializer(serializers.ModelSerializer):
     """Lightweight serializer for home screen item cards"""
     name = serializers.CharField(source='title')
@@ -547,13 +626,17 @@ class ItemListSerializer(serializers.ModelSerializer):
     discount_percentage = serializers.SerializerMethodField()
     currency = serializers.SerializerMethodField()
     has_options = serializers.SerializerMethodField()
+    abroad = serializers.SerializerMethodField()
 
     class Meta:
         model = Item
         fields = [
             'id', 'name', 'image', 'price', 'original_price', 'discount_percentage',
-            'sold_count', 'rating', 'currency', 'has_options',
+            'sold_count', 'rating', 'currency', 'has_options', 'abroad',
         ]
+
+    def get_abroad(self, obj):
+        return abroad_brief(obj)
 
     def get_has_options(self, obj):
         # Lets the card say 'يبدأ من' when price varies by combination.
@@ -612,6 +695,10 @@ class ItemSerializer(serializers.ModelSerializer):
     representative_info = serializers.SerializerMethodField()
     is_favorited = serializers.SerializerMethodField()
     variants = ItemVariantSerializer(many=True, required=False)
+    abroad = serializers.SerializerMethodField()
+    abroad_receiving_location_id = serializers.IntegerField(
+        write_only=True, required=False, allow_null=True)
+    abroad_receiving_location = serializers.SerializerMethodField()
 
     class Meta:
         model = Item
@@ -619,6 +706,8 @@ class ItemSerializer(serializers.ModelSerializer):
             'id', 'owner', 'current_holder', 'title', 'name_ar', 'description',
             'category', 'category_id', 'condition', 'quantity', 'status',
             'options', 'variants',
+            'ships_from_abroad', 'origin_country', 'abroad_min_days', 'abroad_max_days',
+            'abroad_receiving_location_id', 'abroad_receiving_location', 'abroad',
             'package_size', 'warranty_days',
             'price', 'original_price', 'discount_percentage', 'listing_type',
             'rating', 'sold_count', 'total_reviews',
@@ -650,7 +739,22 @@ class ItemSerializer(serializers.ModelSerializer):
                     {'variants': 'منتج بخيارات يحتاج متغيّراً واحداً على الأقل'})
             attrs['options'] = validate_options_and_variants(options, variants or [])
             attrs['variants'] = variants or []
-        return attrs
+        owner = self.instance.owner if self.instance is not None else None
+        return validate_abroad_terms(attrs, self.instance, owner)
+
+    def get_abroad(self, obj):
+        return abroad_brief(obj)
+
+    def get_abroad_receiving_location(self, obj):
+        """The receiving point is the seller's business — their agent's or
+        warehouse's address. Only the owner (to edit it) sees it; the courier
+        gets it on the delivery order."""
+        user = viewer_of(self.context)
+        if (not obj.ships_from_abroad or obj.abroad_receiving_location_id is None
+                or user is None or user.id != obj.owner_id):
+            return None
+        loc = obj.abroad_receiving_location
+        return {'id': loc.id, 'name': loc.name, 'city': loc.city, 'state': loc.state}
 
     def update(self, instance, validated_data):
         """Item.quantity is derived, so a quantity edit is really a stock
@@ -751,12 +855,15 @@ class ItemCreateSerializer(serializers.ModelSerializer):
     current_location_id = serializers.IntegerField(required=False, allow_null=True)
     options = serializers.JSONField(required=False)
     variants = ItemVariantSerializer(many=True, required=False)
+    abroad_receiving_location_id = serializers.IntegerField(required=False, allow_null=True)
 
     class Meta:
         model = Item
         fields = ['title', 'description', 'category', 'condition', 'quantity',
                   'package_size', 'warranty_days', 'current_location_id',
-                  'options', 'variants']
+                  'options', 'variants',
+                  'ships_from_abroad', 'origin_country', 'abroad_min_days',
+                  'abroad_max_days', 'abroad_receiving_location_id']
 
     def to_internal_value(self, data):
         return super().to_internal_value(decode_json_form_fields(data))
@@ -768,7 +875,8 @@ class ItemCreateSerializer(serializers.ModelSerializer):
             raise serializers.ValidationError(
                 {'variants': 'منتج بخيارات يحتاج متغيّراً واحداً على الأقل'})
         attrs['options'] = validate_options_and_variants(options, variants)
-        return attrs
+        request = self.context.get('request')
+        return validate_abroad_terms(attrs, None, getattr(request, 'user', None))
 
     def validate_description(self, value):
         return check_description(value)
@@ -819,87 +927,6 @@ class ItemUpdateLocationSerializer(serializers.Serializer):
             return value
         except Location.DoesNotExist:
             raise serializers.ValidationError('العنوان غير موجود')
-
-
-class FixedPriceListingCardSerializer(serializers.ModelSerializer):
-    """Lightweight card for category browse & home screen"""
-    name = serializers.CharField(source='item.title')
-    name_ar = serializers.CharField(source='item.name_ar')
-    image = serializers.SerializerMethodField()
-    discount_percentage = serializers.SerializerMethodField()
-    store_badges = serializers.SerializerMethodField()
-    sold_count = serializers.IntegerField(source='item.sold_count')
-    rating = serializers.DecimalField(source='item.rating', max_digits=3, decimal_places=2)
-    condition = serializers.CharField(source='item.condition')
-    category = CategorySerializer(source='item.category', read_only=True)
-    currency = serializers.SerializerMethodField()
-
-    class Meta:
-        model = FixedPriceListing
-        fields = [
-            'id', 'name', 'name_ar', 'image',
-            'price', 'original_price', 'discount_percentage',
-            'sold_count', 'rating', 'condition',
-            'deposit_percentage', 'category', 'currency', 'created_at',
-            'store_badges',
-        ]
-
-    def get_store_badges(self, obj):
-        return store_badges_of(obj.item.owner)
-
-    def get_image(self, obj):
-        first = obj.item.images.order_by('order').first()
-        if not first:
-            return None
-        request = self.context.get('request')
-        return request.build_absolute_uri(first.image.url) if request else first.image.url
-
-    def get_discount_percentage(self, obj):
-        return obj.discount_percentage
-
-    def get_currency(self, obj):
-        return 'IQD'
-
-
-class AuctionListingCardSerializer(serializers.ModelSerializer):
-    """Lightweight card for category browse & home screen"""
-    name = serializers.CharField(source='item.title')
-    name_ar = serializers.CharField(source='item.name_ar')
-    image = serializers.SerializerMethodField()
-    condition = serializers.CharField(source='item.condition')
-    category = CategorySerializer(source='item.category', read_only=True)
-    bid_count = serializers.SerializerMethodField()
-    time_remaining_seconds = serializers.SerializerMethodField()
-    currency = serializers.SerializerMethodField()
-
-    class Meta:
-        model = AuctionListing
-        fields = [
-            'id', 'name', 'name_ar', 'image',
-            'starting_price', 'current_price', 'minimum_increment',
-            'bid_count', 'time_remaining_seconds',
-            'condition', 'category', 'status',
-            'start_time', 'end_time', 'currency',
-        ]
-
-    def get_image(self, obj):
-        first = obj.item.images.order_by('order').first()
-        if not first:
-            return None
-        request = self.context.get('request')
-        return request.build_absolute_uri(first.image.url) if request else first.image.url
-
-    def get_bid_count(self, obj):
-        return obj.bids.count()
-
-    def get_time_remaining_seconds(self, obj):
-        if obj.status == 'active':
-            delta = obj.end_time - timezone.now()
-            return max(0, int(delta.total_seconds()))
-        return 0
-
-    def get_currency(self, obj):
-        return 'IQD'
 
 
 class FixedPriceListingSerializer(serializers.ModelSerializer):
@@ -982,7 +1009,7 @@ class FixedPriceListingCreateSerializer(serializers.ModelSerializer):
         original_price = attrs.get('original_price')
         if original_price is not None and price is not None and price >= original_price:
             raise serializers.ValidationError({
-                'price': 'Price must be lower than the original price when a discount is set.'
+                'price': 'يجب أن يكون السعر أقل من السعر الأصلي عند وضع خصم'
             })
         return attrs
 
@@ -1122,12 +1149,12 @@ class AuctionListingCreateSerializer(serializers.ModelSerializer):
 
         if start_time >= end_time:
             raise serializers.ValidationError(
-                {"end_time": "End time must be after start time."}
+                {"end_time": "يجب أن يكون وقت الانتهاء بعد وقت البدء"}
             )
 
         if end_time <= now:
             raise serializers.ValidationError(
-                {"end_time": "End time must be in the future."}
+                {"end_time": "يجب أن يكون وقت الانتهاء في المستقبل"}
             )
 
         # Bidders' deposits sit for as long as it runs.
@@ -1227,10 +1254,13 @@ class ReservationSerializer(serializers.ModelSerializer):
     can_pay_deposit = serializers.SerializerMethodField()
     can_hand_over = serializers.SerializerMethodField()
     can_mark_goods_returned = serializers.SerializerMethodField()
+    abroad = serializers.SerializerMethodField()
+    merge_key = serializers.SerializerMethodField()
 
     class Meta:
         model = Reservation
         fields = [
+            'abroad', 'merge_key', 'ship_separately',
             'can_pay_deposit', 'can_hand_over', 'handed_over_at',
             'can_mark_goods_returned', 'goods_returned_at',
             'id', 'item', 'buyer', 'quantity', 'deposit_amount', 'total_price',
@@ -1275,6 +1305,42 @@ class ReservationSerializer(serializers.ModelSerializer):
 
     def get_installment(self, obj):
         return _reservation_installment(obj)
+
+    def get_abroad(self, obj):
+        """Everything the order's timeline and its buttons need for an order
+        shipped from abroad; None for any other order.
+
+        The expected window counts from payment once there is one, and from
+        now before it — so the pending order shows the same dates the product
+        page did when the buyer tapped «احجز»."""
+        if not obj.ships_from_abroad:
+            return None
+        start = obj.completed_at or timezone.now()
+        user = viewer_of(self.context)
+        is_seller = user is not None and user.id in (obj.item.owner_id, obj.item.current_holder_id)
+        paid_and_open = obj.status == 'completed' and not obj.payment_released_to_seller
+        return {
+            'country': obj.origin_country,
+            'min_days': obj.abroad_min_days,
+            'max_days': obj.abroad_max_days,
+            'expected_from': timezone.localdate(
+                start + timedelta(days=obj.abroad_min_days or 0)).isoformat(),
+            'expected_to': timezone.localdate(
+                start + timedelta(days=obj.abroad_max_days or 0)).isoformat(),
+            'stage': obj.abroad_stage,
+            'shipped_at': obj.abroad_shipped_at,
+            'tracking_number': obj.abroad_tracking_number or None,
+            'carrier': obj.abroad_carrier or None,
+            'arrived_at': obj.abroad_arrived_at,
+            'ship_by': obj.abroad_ship_by,
+            'refund_from': obj.abroad_refund_from,
+            'is_late': obj.abroad_is_late(),
+            'terms_accepted_at': obj.abroad_terms_accepted_at,
+            # Tracking can be corrected until the goods reach Iraq.
+            'can_mark_shipped': is_seller and paid_and_open and not obj.abroad_arrived_at,
+            'can_mark_arrived': (is_seller and paid_and_open and bool(obj.abroad_shipped_at)
+                                 and not obj.abroad_arrived_at),
+        }
 
     def get_can_pay_deposit(self, obj):
         """Only with a courier to collect the rest at the door."""
@@ -1422,7 +1488,19 @@ class ReservationSerializer(serializers.ModelSerializer):
             return False
         if not _active_company(self.context):
             return False
+        if obj.abroad_dispatch_refusal():
+            return False
         return _latest_leg(obj, 'outbound') is None
+
+    def get_merge_key(self, obj):
+        """Orders with the same key leave in one delivery trip with one fee —
+        the buyer's paid orders from one seller to one address, while none has
+        left yet (delivery_utils.merge_key). The app groups them by it; a
+        split-off order keeps its key so the seller can put it back."""
+        if obj.status != 'completed':
+            return None
+        from .delivery_utils import merge_key
+        return merge_key(obj, self.context.setdefault('_pickup_cache', {}))
 
     def get_can_mark_goods_returned(self, obj):
         """Mirrors ReservationViewSet.goods_returned — the seller's."""
@@ -1520,6 +1598,9 @@ class CreateReservationSerializer(serializers.Serializer):
     delivery_location_id = serializers.IntegerField(required=False, allow_null=True)
     coupon_collection_id = serializers.IntegerField(required=False, allow_null=True)
     offer_message_id = serializers.IntegerField(required=False, allow_null=True)
+    # The buyer ticked «أعرف أن هذا طلب مسبق يصل خلال…». Required for an item
+    # shipped from abroad (see abroad_consent_refusal in views).
+    abroad_terms_accepted = serializers.BooleanField(required=False, default=False)
 
     def validate_item_id(self, value):
         try:
@@ -1718,7 +1799,7 @@ class ResolveDisputeSerializer(serializers.Serializer):
         if data.get('resolution_action') == 'partial_refund':
             if not data.get('partial_refund_amount'):
                 raise serializers.ValidationError(
-                    "partial_refund_amount is required when resolution_action is 'partial_refund'"
+                    "اكتب مبلغ الاسترداد الجزئي"
                 )
             if data['partial_refund_amount'] <= 0:
                 raise serializers.ValidationError(
@@ -1846,7 +1927,7 @@ class RepresentativeCreateSerializer(serializers.Serializer):
         request = self.context.get('request')
 
         if not request:
-            raise serializers.ValidationError("Request context required")
+            raise serializers.ValidationError("تعذّر التحقق من الطلب")
 
         try:
             item = Item.objects.get(id=item_id)
@@ -2604,9 +2685,15 @@ class UserRegistrationSerializer(serializers.ModelSerializer):
             raise serializers.ValidationError('اسم المستخدم محجوز لحساب آخر')
         return check_username(value)
 
+    # The app asks for it; the API does not insist, so a build from before it
+    # existed can still sign people up.
+    gender = serializers.ChoiceField(choices=User.GENDER_CHOICES, required=False,
+                                     allow_blank=True, default='')
+
     class Meta:
         model = User
-        fields = ['username', 'first_name', 'last_name', 'email', 'phone', 'password', 'password2']
+        fields = ['username', 'first_name', 'last_name', 'email', 'phone', 'password', 'password2',
+                  'gender']
 
     def validate_phone(self, value):
         """Reject early and in the caller's own terms. The model would also
@@ -3014,7 +3101,7 @@ class CreateReportSerializer(serializers.Serializer):
         try:
             target = model.objects.get(id=data['target_id'])
         except model.DoesNotExist:
-            raise serializers.ValidationError({'target_id': f'{target_type} not found'})
+            raise serializers.ValidationError({'target_id': 'لم يُعثر على ما تبلّغ عنه'})
 
         if target_type == 'user':
             target_owner = target
@@ -3308,7 +3395,7 @@ class RequestReelUploadSerializer(serializers.Serializer):
 
     def validate_content_type(self, value):
         if not value.startswith('video/'):
-            raise serializers.ValidationError('content_type must be a video/* MIME type')
+            raise serializers.ValidationError('الملف يجب أن يكون فيديو')
         return value
 
 
@@ -3403,11 +3490,18 @@ class LiveSessionItemSerializer(serializers.ModelSerializer):
     """A queued/shown product during a live session, with its live-only price/deposit"""
     item = ItemListSerializer(read_only=True)
     pay_in_full = serializers.SerializerMethodField()
+    available_quantity = serializers.SerializerMethodField()
 
     class Meta:
         model = LiveSessionItem
-        fields = ['id', 'item', 'price', 'deposit_amount', 'pay_in_full', 'order', 'status', 'shown_at', 'created_at']
+        fields = ['id', 'item', 'price', 'deposit_amount', 'pay_in_full', 'available_quantity',
+                  'order', 'status', 'shown_at', 'created_at']
         read_only_fields = ['status', 'shown_at', 'created_at']
+
+    def get_available_quantity(self, obj):
+        """The most the reserve sheet lets a viewer ask for (views.live_stock)."""
+        from .views import live_stock
+        return live_stock(obj.item)
 
     def get_pay_in_full(self, obj):
         """No courier to collect the rest at the door: the price is paid now."""

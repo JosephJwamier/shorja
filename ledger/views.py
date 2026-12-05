@@ -148,7 +148,11 @@ class LedgerEntryViewSet(StoreScopedMixin, viewsets.ModelViewSet):
                 raise ValidationError({'contact': 'رقم غير صالح'})
         if params.get('source') in (LedgerEntry.SOURCE_MANUAL, LedgerEntry.SOURCE_APP):
             qs = qs.filter(source=params['source'])
-        if params.get('include_void') != '1':
+        # «الملغاة» في التطبيق: الملغاة وحدها، فتمتلئ الصفحة بها بدل أن يصفّي
+        # التطبيق 30 قيداً عادياً فيرى صفحة فارغة.
+        if params.get('void_only') == '1':
+            qs = qs.filter(is_void=True)
+        elif params.get('include_void') != '1':
             qs = qs.filter(is_void=False)
         start = parse_date(params.get('start') or '')
         end = parse_date(params.get('end') or '')

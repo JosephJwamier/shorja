@@ -818,3 +818,99 @@ def test_finalize_live_auction_skips_if_not_due_yet(client, owner, store, catego
 
     auction.refresh_from_db()
     assert auction.status == 'active'
+
+
+# ── the reserve sheet shows why it failed (2026-12-05) ─────────────────────
+# The app put these errors in a SnackBar behind the open sheet, so the viewer
+# saw nothing. Each carries a code now, with what the app needs to offer the
+# way out: top up the wallet, or ask for fewer pieces.
+
+def _reserve(client, session, entry, quantity=1):
+    return client.post(
+        f'/api/live-sessions/{session.id}/reserve/',
+        {'queue_item_id': entry.id, 'quantity': quantity, 'screenshot': make_screenshot()},
+        format='multipart',
+    )
+
+
+def test_short_of_money_says_how_much_is_missing(client, owner, store, category, buyer):
+    session = make_session(store, status='live')
+    item = make_item(owner, category, quantity=5)
+    entry = make_queue_item(session, item, price='100.00', deposit='20.00')
+    fund_wallet(buyer, '5.00')
+    auth(client, buyer)
+
+    response = _reserve(client, session, entry, quantity=2)
+
+    assert response.status_code == 400
+    assert response.data['code'] == 'insufficient_balance'
+    assert (Decimal(response.data['required']), Decimal(response.data['available']),
+            Decimal(response.data['missing'])) == (Decimal('40.00'), Decimal('5.00'), Decimal('35.00'))
+    item.refresh_from_db()
+    assert item.quantity == 5
+    assert not Reservation.objects.filter(item=item).exists()
+    assert get_or_create_wallet(buyer).balance == Decimal('5.00')
+
+
+def test_more_than_is_left_says_what_is_left(client, owner, store, category, buyer):
+    session = make_session(store, status='live')
+    item = make_item(owner, category, quantity=2)
+    entry = make_queue_item(session, item, price='100.00', deposit='20.00')
+    fund_wallet(buyer, '1000.00')
+    auth(client, buyer)
+
+    response = _reserve(client, session, entry, quantity=3)
+
+    assert response.status_code == 400
+    assert response.data['code'] == 'not_enough_stock'
+    assert response.data['available_quantity'] == 2
+    assert '2' in response.data['message']
+    assert not Reservation.objects.filter(item=item).exists()
+    # Exactly what is left still goes through.
+    assert _reserve(client, session, entry, quantity=2).status_code == 201
+
+
+def test_stock_is_checked_before_money(client, owner, store, category, buyer):
+    """Asking for too many with an empty wallet: lowering the quantity comes
+    first — it may well be what makes the wallet enough."""
+    session = make_session(store, status='live')
+    item = make_item(owner, category, quantity=1)
+    entry = make_queue_item(session, item, price='100.00', deposit='20.00')
+    auth(client, buyer)
+
+    assert _reserve(client, session, entry, quantity=4).data['code'] == 'not_enough_stock'
+
+
+def test_the_queue_entry_tells_the_sheet_its_limit(owner, store, category):
+    from core.serializers import LiveSessionItemSerializer
+    session = make_session(store, status='live')
+    entry = make_queue_item(session, make_item(owner, category, quantity=3))
+    assert LiveSessionItemSerializer(entry).data['available_quantity'] == 3
+
+
+def test_every_viewer_learns_what_is_left_after_a_reservation(client, owner, store, category, buyer):
+    session = make_session(store, status='live')
+    item = make_item(owner, category, quantity=5)
+    entry = make_queue_item(session, item, price='100.00', deposit='20.00')
+    fund_wallet(buyer, '1000.00')
+    auth(client, buyer)
+
+    with patch('core.views.broadcast_live_event') as broadcast:
+        assert _reserve(client, session, entry, quantity=2).status_code == 201
+
+    reserved = [c.args[2] for c in broadcast.call_args_list if c.args[1] == 'item_reserved']
+    assert reserved and reserved[0]['available_quantity'] == 3
+
+
+def test_showing_a_product_announces_its_stock(client, owner, store, category):
+    session = make_session(store, status='live')
+    entry = make_queue_item(session, make_item(owner, category, quantity=4), status='queued')
+    auth(client, owner)
+
+    with patch('core.views.broadcast_live_event') as broadcast:
+        response = client.post(f'/api/live-sessions/{session.id}/now-showing/',
+                               {'queue_item_id': entry.id}, format='json')
+
+    assert response.status_code == 200, response.data
+    shown = [c.args[2] for c in broadcast.call_args_list if c.args[1] == 'product_now_showing']
+    assert shown[0]['available_quantity'] == 4

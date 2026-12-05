@@ -197,6 +197,20 @@ def test_void_hides_the_entry_from_the_book_but_keeps_the_row(client):
     assert LedgerEntry.objects.filter(id=eid).exists()
 
 
+def test_void_only_fills_the_page_with_voided_entries(client):
+    """فلتر «الملغاة»: 35 قيداً عادياً أحدث من الملغى لا تملأ الصفحة الأولى
+    (30) فتُخفيه؛ void_only يأتي بالملغاة وحدها."""
+    old = post_entry(client, kind='sale_cash', amount='5').data['id']
+    client.post(f'/api/ledger/entries/{old}/void/', {}, format='json')
+    for _ in range(35):
+        post_entry(client, kind='sale_cash', amount='1')
+    rows = client.get('/api/ledger/entries/?include_void=1&void_only=1').data['results']
+    assert [r['id'] for r in rows] == [old]
+    # بدونه يبقى السلوك القديم: الملغى خارج الصفحة الأولى.
+    first = client.get('/api/ledger/entries/?include_void=1').data['results']
+    assert old not in [r['id'] for r in first]
+
+
 # ---------------------------------------------------------------------------
 # mirroring in-app sales
 # ---------------------------------------------------------------------------

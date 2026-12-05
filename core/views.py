@@ -83,7 +83,6 @@ from .models import (ItemImage, ItemVariant, Location,
 
 from .serializers import (store_name_of, ItemImageSerializer, FixedPriceListingCreateSerializer,
                           ItemSerializer, ItemCreateSerializer, ItemListSerializer,
-                          FixedPriceListingCardSerializer, AuctionListingCardSerializer,
                           AuctionListingCreateSerializer,
                           ResolveDisputeSerializer,
                           FixedPriceListingSerializer, AuctionListingSerializer,
@@ -170,6 +169,39 @@ def _tell_dispute_opened(dispute):
 
 
 NO_COURIER = 'الدفع بالعربون غير متاح حالياً لعدم وجود شركة توصيل — ادفع المبلغ كاملاً'
+
+
+def live_stock(item):
+    """How many pieces can be bought from the live screen: a live sale goes
+    through the item's default variant only (LiveSessionViewSet.reserve), so
+    that variant's stock — not the item's total over all its variants."""
+    variant = item.default_variant
+    return variant.quantity if variant is not None else 0
+
+
+def short_of_stock(available):
+    """The live reserve asked for more than is left. `available` lets the app
+    lower the quantity on its own instead of guessing again."""
+    return Response({
+        'success': False,
+        'code': 'not_enough_stock',
+        'available_quantity': available,
+        'message': 'نفدت الكمية' if available <= 0 else f'المتوفّر {available} فقط — قلّل الكمية',
+    }, status=status.HTTP_400_BAD_REQUEST)
+
+
+def short_of_money(required, available):
+    """The wallet cannot pay what is due now. The app offers to top it up
+    (code insufficient_balance), and shows how much is missing."""
+    missing = max(required - available, Decimal('0.00')) if required is not None else None
+    return Response({
+        'success': False,
+        'code': 'insufficient_balance',
+        'required': str(required) if required is not None else None,
+        'available': str(available),
+        'missing': str(missing) if missing is not None else None,
+        'message': 'رصيد محفظتك لا يكفي لهذا الحجز',
+    }, status=status.HTTP_400_BAD_REQUEST)
 
 
 def _no_pickup_address():
@@ -533,6 +565,13 @@ class ItemViewSet(viewsets.ModelViewSet):
                 'message': 'لا يمكن حذف المنتج وعليه مزايدات — أنهِ المزاد أولاً',
             }, status=status.HTTP_400_BAD_REQUEST)
 
+        if item.status != 'archived' and self._has_open_orders(item):
+            return Response({
+                'success': False,
+                'message': 'على هذا المنتج طلب لم يكتمل بعد — يُحذف بعد تسليمه '
+                           'أو إلغائه. لإخفائه عن الزبائن الآن أوقف عرضه مؤقتاً',
+            }, status=status.HTTP_400_BAD_REQUEST)
+
         if item.status != 'archived':
             reason = (request.data.get('reason') or '').strip() or 'حذف بواسطة المالك عبر التطبيق'
             archive_item(item, reason=reason, actor=request.user)
@@ -546,6 +585,17 @@ class ItemViewSet(viewsets.ModelViewSet):
     @staticmethod
     def _auction_is_being_bid_on(item):
         return Bid.objects.filter(auction__item=item, auction__status='active').exists()
+
+    @staticmethod
+    def _has_open_orders(item):
+        """A buyer is still waiting on this item: an order not yet paid, paid
+        with the money still held, or under dispute. Deleting it then would
+        leave the order pointing at a product its seller can no longer see —
+        and a return would put the piece back into that deleted product."""
+        return item.reservations.filter(
+            Q(status__in=['pending', 'disputed'])
+            | Q(status__in=['confirmed', 'completed'], payment_released_to_seller=False)
+        ).exists()
 
     def update(self, request, *args, **kwargs):
         # People have put money on what the listing says it is.
@@ -604,7 +654,7 @@ class ItemViewSet(viewsets.ModelViewSet):
             except Exception:
                 # The storage error's text (bucket, endpoint) is for the log.
                 logger.exception('Image %s of item %s failed to upload', idx + 1, item.id)
-                errors.append(f"Failed to upload image {idx + 1}")
+                errors.append(f"تعذّر رفع الصورة {idx + 1}")
 
         return created_images, errors
 
@@ -669,9 +719,9 @@ class ItemViewSet(viewsets.ModelViewSet):
 
                 message = 'أُضيف المنتج'
                 if created_images:
-                    message += f' with {len(created_images)} image(s)'
+                    message += f' مع {len(created_images)} صورة'
                 if image_errors:
-                    message += f', but {len(image_errors)} image(s) failed to upload'
+                    message += f'، لكن تعذّر رفع {len(image_errors)} صورة'
 
                 return Response({
                     'success': True,
@@ -888,6 +938,13 @@ class ItemViewSet(viewsets.ModelViewSet):
                 'message': 'لا يمكن إنشاء مزاد — يُنشأ للمنتج المسوّدة فقط'
             }, status=status.HTTP_400_BAD_REQUEST)
 
+        # An auction's winner pays at once and expects the piece in days; a
+        # pre-order's wait and its cancel-before-shipping rule do not fit a
+        # sale settled by bidding.
+        if item.ships_from_abroad:
+            return Response({'success': False, 'message': ABROAD_NOT_HERE},
+                            status=status.HTTP_400_BAD_REQUEST)
+
         serializer = AuctionListingCreateSerializer(data=request.data)
 
         if serializer.is_valid():
@@ -1033,12 +1090,9 @@ class ItemViewSet(viewsets.ModelViewSet):
         """GET /items/mine/?filter=active|paused|draft|reserved|sold&q=...
 
         Paginated, newest first, never the deleted (archived) ones. `counts`
-        rides along so the app's filter chips show how many each holds."""
+        rides along on the first page so the app's filter chips show how many
+        each holds; the pages after it would only repeat them."""
         base = Item.objects.filter(owner=request.user).exclude(status='archived')
-        counts = base.aggregate(
-            all=Count('pk'),
-            **{key: Count('pk', filter=q) for key, q in self.MINE_FILTERS.items()},
-        )
         queryset = base
         key = request.query_params.get('filter')
         if key in self.MINE_FILTERS:
@@ -1051,7 +1105,11 @@ class ItemViewSet(viewsets.ModelViewSet):
         page = paginator.paginate_queryset(queryset, request, view=self)
         data = ItemSerializer(page, many=True, context={'request': request}).data
         response = paginator.get_paginated_response(data)
-        response.data['counts'] = counts
+        if paginator.page.number == 1:
+            response.data['counts'] = base.aggregate(
+                all=Count('pk'),
+                **{key: Count('pk', filter=q) for key, q in self.MINE_FILTERS.items()},
+            )
         return response
 
     @action(detail=True, methods=['post'], url_path='set_paused',
@@ -1473,7 +1531,7 @@ class FixedPriceListingViewSet(SafeRankingCacheMixin, viewsets.ReadOnlyModelView
         freshness, then spread so one store or one category cannot fill it.
         Their own items, what they already reserved, and what is reserved
         right now are left out."""
-        from .services.home_ranking import Candidate, diversify, rank
+        from .services.home_ranking import diversify, rank
 
         authenticated = bool(getattr(user, 'is_authenticated', False))
         cache_key = ('recommended_listing_ids:%s' % user.id if authenticated
@@ -1482,19 +1540,10 @@ class FixedPriceListingViewSet(SafeRankingCacheMixin, viewsets.ReadOnlyModelView
         if cached is not None:
             return cached
 
-        affinity, governorate = {}, ''
-        base_qs = self.get_queryset().filter(item__status='active')
+        affinity, governorate, gender, base_qs = self._ranking_inputs(user)
         if authenticated:
-            affinity = dict(UserCategoryAffinity.objects.filter(user=user, score__gt=0)
-                            .values_list('category_id', 'score'))
-            governorate = (Location.objects.filter(user=user, is_active=True)
-                           .order_by('-is_primary', '-created_at')
-                           .values_list('state', flat=True).first()) or ''
-            base_qs = (base_qs.exclude(item__owner=user)
-                       .exclude(item__reservations__buyer=user))
+            base_qs = base_qs.exclude(item__reservations__buyer=user)
 
-        fields = ('pk', 'item__category_id', 'item__category__parent_id', 'item__owner_id',
-                  'item__rating', 'n_reviews', 'created_at', 'item__current_location__state')
         annotated = base_qs.annotate(n_reviews=Count('item__product_reviews', distinct=True))
         rows = {}
         # The person's own categories, then the newest of everything: a new
@@ -1504,22 +1553,136 @@ class FixedPriceListingViewSet(SafeRankingCacheMixin, viewsets.ReadOnlyModelView
                 Category.objects.filter(parent_id__in=affinity).values_list('pk', flat=True))
             for row in (annotated.filter(Q(item__category_id__in=interested)
                                          | Q(item__category__parent_id__in=interested))
-                        .order_by('-created_at').values_list(*fields)[:self.RECOMMENDED_CANDIDATES // 2]):
+                        .order_by('-created_at')
+                        .values_list(*self.CANDIDATE_FIELDS)[:self.RECOMMENDED_CANDIDATES // 2]):
                 rows[row[0]] = row
-        for row in annotated.order_by('-created_at').values_list(*fields)[:self.RECOMMENDED_CANDIDATES]:
+        for row in (annotated.order_by('-created_at')
+                    .values_list(*self.CANDIDATE_FIELDS)[:self.RECOMMENDED_CANDIDATES]):
             rows.setdefault(row[0], row)
 
-        candidates = [
-            Candidate(pk=pk, category_id=cat, parent_category_id=parent, owner_id=owner,
-                      rating=float(rating or 0), reviews=n or 0, created_at=created,
-                      governorate=state or '')
-            for pk, cat, parent, owner, rating, n, created, state in rows.values()
-        ]
+        candidates = [self._candidate(row) for row in rows.values()]
         ranked = diversify(rank(candidates, affinity=affinity, governorate=governorate,
-                                now=timezone.now()))
+                                now=timezone.now(), gender=gender))
         ordered_ids = [c.pk for c in ranked][:self.RECOMMENDED_POOL_SIZE]
 
         self._cache_set(cache_key, ordered_ids, self.RECOMMENDED_CACHE_TTL)
+        return ordered_ids
+
+    # What one ranking row reads. The three audiences are the category's,
+    # its parent's and its grandparent's: the nearest that is not 'all' wins,
+    # as in Category.effective_audience, without a query per row.
+    CANDIDATE_FIELDS = ('pk', 'item__category_id', 'item__category__parent_id', 'item__owner_id',
+                        'item__rating', 'n_reviews', 'created_at',
+                        'item__current_location__state',
+                        'item__category__audience', 'item__category__parent__audience',
+                        'item__category__parent__parent__audience')
+
+    @staticmethod
+    def _candidate(row):
+        from .services.home_ranking import Candidate
+        pk, cat, parent, owner, rating, n, created, state, *audiences = row
+        audience = next((a for a in audiences if a and a != 'all'), 'all')
+        return Candidate(pk=pk, category_id=cat, parent_category_id=parent, owner_id=owner,
+                         rating=float(rating or 0), reviews=n or 0, created_at=created,
+                         governorate=state or '', audience=audience)
+
+    def _ranking_inputs(self, user):
+        """(affinity, governorate, gender, listings) for ordering the home page
+        for this person. Their own items are never offered back to them.
+
+        Someone with no interests yet borrows those of people of their own
+        sex (_cohort_affinity), so a new account opens on something likelier
+        than the newest of everything. It is a seed, not a claim: the first
+        thing they open becomes real affinity and replaces it."""
+        affinity, governorate, gender = {}, '', ''
+        base_qs = self.get_queryset().filter(item__status='active')
+        if getattr(user, 'is_authenticated', False):
+            gender = getattr(user, 'gender', '') or ''
+            affinity = dict(UserCategoryAffinity.objects.filter(user=user, score__gt=0)
+                            .values_list('category_id', 'score'))
+            if not affinity:
+                affinity = self._cohort_affinity(gender)
+            governorate = (Location.objects.filter(user=user, is_active=True)
+                           .order_by('-is_primary', '-created_at')
+                           .values_list('state', flat=True).first()) or ''
+            base_qs = base_qs.exclude(item__owner=user)
+        return affinity, governorate, gender, base_qs
+
+    COHORT_TOP_CATEGORIES = 8
+    # One person is a taste, not a pattern.
+    COHORT_MIN_PEOPLE = 2
+    COHORT_CACHE_TTL = 3600
+
+    def _cohort_affinity(self, gender):
+        """{category id: weight} of what most people of this sex care about.
+        Counted in people rather than summed scores, so one very busy
+        account cannot speak for everyone."""
+        if gender not in ('male', 'female'):
+            return {}
+        key = 'cohort_affinity:%s' % gender
+        cached = self._cache_get(key)
+        if cached is not None:
+            return cached
+        rows = (UserCategoryAffinity.objects
+                .filter(user__gender=gender, score__gt=0)
+                .values('category_id')
+                .annotate(people=Count('user_id', distinct=True))
+                .filter(people__gte=self.COHORT_MIN_PEOPLE)
+                .order_by('-people', 'category_id')[:self.COHORT_TOP_CATEGORIES])
+        out = {r['category_id']: r['people'] for r in rows}
+        self._cache_set(key, out, self.COHORT_CACHE_TTL)
+        return out
+
+    # The newest this many are ordered; the older ones follow them newest
+    # first, as plain ids, up to the tail's size — so one endpoint is the
+    # whole shop and the app needs no second list to fall back on.
+    DISCOVER_POOL_SIZE = 3000
+    DISCOVER_TAIL_SIZE = 20000
+    DISCOVER_CACHE_TTL = 600
+
+    @action(detail=False, methods=['get'], permission_classes=[AllowAny])
+    def discover(self, request):
+        """«اكتشف المزيد»: every listing on sale, once, for this person — their
+        interests first, then their governorate, then everything else, then
+        what was made for the other sex (services.home_ranking.discover_order).
+
+        Unlike «مقترح لك» it keeps what they reserved before: this is the
+        whole shop, and buying something once is no reason to hide it."""
+        ordered_ids = self._discover_listing_ids(request.user)
+        page = self.paginate_queryset(ordered_ids)
+        page_ids = page if page is not None else ordered_ids
+        by_id = (item_related(self.get_queryset(), 'item')
+                 .filter(pk__in=page_ids, item__status='active').in_bulk())
+        ordered_page = [by_id[pk] for pk in page_ids if pk in by_id]
+        data = FixedPriceListingSerializer(ordered_page, many=True,
+                                           context={'request': request}).data
+        if page is None:
+            return Response(data)
+        return self.get_paginated_response(data)
+
+    def _discover_listing_ids(self, user):
+        from .services.home_ranking import discover_order
+
+        authenticated = bool(getattr(user, 'is_authenticated', False))
+        cache_key = ('discover_listing_ids:%s' % user.id if authenticated
+                     else 'discover_listing_ids:anon')
+        cached = self._cache_get(cache_key)
+        if cached is not None:
+            return cached
+
+        affinity, governorate, gender, base_qs = self._ranking_inputs(user)
+        newest = base_qs.order_by('-created_at', '-pk')
+        rows = list(newest.annotate(n_reviews=Count('item__product_reviews', distinct=True))
+                    .values_list(*self.CANDIDATE_FIELDS)[:self.DISCOVER_POOL_SIZE])
+        ordered = discover_order([self._candidate(row) for row in rows],
+                                 affinity=affinity, governorate=governorate,
+                                 now=timezone.now(), gender=gender)
+        ordered_ids = [c.pk for c in ordered]
+        if len(rows) == self.DISCOVER_POOL_SIZE:
+            # Same order, same filter: the slice starts where the pool ended.
+            ordered_ids += list(newest.values_list('pk', flat=True)[
+                self.DISCOVER_POOL_SIZE:self.DISCOVER_POOL_SIZE + self.DISCOVER_TAIL_SIZE])
+        self._cache_set(cache_key, ordered_ids, self.DISCOVER_CACHE_TTL)
         return ordered_ids
 
 
@@ -2718,7 +2881,7 @@ class LiveSessionViewSet(mixins.CreateModelMixin, mixins.RetrieveModelMixin,
         if role not in ('subscriber', 'publisher'):
             return Response({
                 'success': False,
-                'message': "role must be 'subscriber' or 'publisher'"
+                'message': 'نوع الانضمام غير صحيح'
             }, status=status.HTTP_400_BAD_REQUEST)
 
         if role == 'publisher':
@@ -2772,6 +2935,12 @@ class LiveSessionViewSet(mixins.CreateModelMixin, mixins.RetrieveModelMixin,
                 'message': 'أضف منتجاتك فقط'
             }, status=status.HTTP_403_FORBIDDEN)
 
+        # A live sale is a tap and a deposit, with no page showing the
+        # shipping window and no tick agreeing to it.
+        if item.ships_from_abroad:
+            return Response({'success': False, 'message': ABROAD_NOT_HERE},
+                            status=status.HTTP_400_BAD_REQUEST)
+
         if session.items.filter(item=item, status__in=['queued', 'now_showing']).exists():
             return Response({
                 'success': False,
@@ -2821,7 +2990,7 @@ class LiveSessionViewSet(mixins.CreateModelMixin, mixins.RetrieveModelMixin,
         if new_status is not None and new_status not in ('queued', 'skipped'):
             return Response({
                 'success': False,
-                'message': "status can only be set to 'queued' or 'skipped' here"
+                'message': 'لا يمكن تغيير الحالة إلى هذه القيمة هنا'
             }, status=status.HTTP_400_BAD_REQUEST)
 
         update_fields = []
@@ -2879,6 +3048,7 @@ class LiveSessionViewSet(mixins.CreateModelMixin, mixins.RetrieveModelMixin,
             'price': str(queue_item.price),
             'deposit_amount': str(queue_item.deposit_amount),
             'pay_in_full': get_active_delivery_company() is None,
+            'available_quantity': live_stock(queue_item.item),
         })
 
         return Response({
@@ -2986,6 +3156,10 @@ class LiveSessionViewSet(mixins.CreateModelMixin, mixins.RetrieveModelMixin,
                 'message': 'المنتج غير متاح للعرض'
             }, status=status.HTTP_400_BAD_REQUEST)
 
+        if item.ships_from_abroad:
+            return Response({'success': False, 'message': ABROAD_NOT_HERE},
+                            status=status.HTTP_400_BAD_REQUEST)
+
         fixed_listing = getattr(item, 'fixed_listing', None)
         price = serializer.validated_data.get('price') or (fixed_listing.price if fixed_listing else None)
         deposit_amount = serializer.validated_data.get('deposit_amount') or (
@@ -3038,6 +3212,7 @@ class LiveSessionViewSet(mixins.CreateModelMixin, mixins.RetrieveModelMixin,
             'price': str(queue_item.price),
             'deposit_amount': str(queue_item.deposit_amount),
             'pay_in_full': get_active_delivery_company() is None,
+            'available_quantity': live_stock(queue_item.item),
         })
 
         return Response({
@@ -3117,6 +3292,7 @@ class LiveSessionViewSet(mixins.CreateModelMixin, mixins.RetrieveModelMixin,
             'price': str(queue_item.price),
             'deposit_amount': str(queue_item.deposit_amount),
             'pay_in_full': get_active_delivery_company() is None,
+            'available_quantity': live_stock(queue_item.item),
         })
 
         return Response({
@@ -3423,7 +3599,7 @@ class LiveSessionViewSet(mixins.CreateModelMixin, mixins.RetrieveModelMixin,
 
         return Response({
             'success': True,
-            'message': 'حُظر المستخدم' if created else 'User already banned',
+            'message': 'حُظر المستخدم' if created else 'المستخدم محظور مسبقاً',
             'data': LiveSessionBanSerializer(ban).data
         }, status=status.HTTP_201_CREATED if created else status.HTTP_200_OK)
 
@@ -3484,6 +3660,7 @@ class LiveSessionViewSet(mixins.CreateModelMixin, mixins.RetrieveModelMixin,
 
         quantity = serializer.validated_data['quantity']
         sold_out = False
+        due_now = None
 
         try:
             with transaction.atomic():
@@ -3529,10 +3706,7 @@ class LiveSessionViewSet(mixins.CreateModelMixin, mixins.RetrieveModelMixin,
                                     status=status.HTTP_400_BAD_REQUEST)
                 live_variant = ItemVariant.objects.select_for_update().get(pk=live_variant.pk)
                 if quantity > live_variant.quantity:
-                    return Response({
-                        'success': False,
-                        'message': f'المتوفّر {live_variant.quantity} فقط'
-                    }, status=status.HTTP_400_BAD_REQUEST)
+                    return short_of_stock(live_variant.quantity)
 
                 total_price = queue_item.price * quantity
                 if total_price > MAX_AMOUNT:
@@ -3550,6 +3724,13 @@ class LiveSessionViewSet(mixins.CreateModelMixin, mixins.RetrieveModelMixin,
                     return Response({'success': False, 'code': 'full_payment_only', 'message': FULL_PAYMENT_ONLY},
                                     status=status.HTTP_400_BAD_REQUEST)
                 deposit_amount = queue_item.deposit_amount * quantity
+                due_now = total_price if pay_in_full else deposit_amount
+                # Asked before the order is written, so the answer can say how
+                # much is missing. debit_balance below still guards the race
+                # (a second tap spending the same money) — see the except.
+                balance = get_or_create_wallet(request.user).available_balance
+                if balance < due_now:
+                    return short_of_money(due_now, balance)
 
                 delivery_location_id = serializer.validated_data.get('delivery_location_id')
                 if delivery_location_id:
@@ -3595,7 +3776,7 @@ class LiveSessionViewSet(mixins.CreateModelMixin, mixins.RetrieveModelMixin,
                 # the reservation above — rolls back.
                 debit_balance(
                     user=request.user,
-                    amount=total_price if pay_in_full else deposit_amount,
+                    amount=due_now,
                     transaction_type='purchase',
                     item=item,
                     reservation=reservation
@@ -3621,13 +3802,11 @@ class LiveSessionViewSet(mixins.CreateModelMixin, mixins.RetrieveModelMixin,
                     queue_item.status = 'sold_out'
                     queue_item.save(update_fields=['status'])
 
-        except ValueError as e:
-            return Response({
-                'success': False,
-                'message': 'رصيدك لا يكفي لهذا الحجز',
-                'errors': str(e)
-            }, status=status.HTTP_400_BAD_REQUEST)
-        except (Location.DoesNotExist, TypeError, ValueError):
+        except ValueError:
+            # The wallet's own guard: another tap spent the money between the
+            # check above and the debit. Rolled back whole.
+            return short_of_money(due_now, get_or_create_wallet(request.user).available_balance)
+        except (Location.DoesNotExist, TypeError):
             return Response({
                 'success': False,
                 'message': 'عنوان التوصيل غير موجود'
@@ -3648,6 +3827,8 @@ class LiveSessionViewSet(mixins.CreateModelMixin, mixins.RetrieveModelMixin,
             'buyer_username': request.user.username,
             'quantity': quantity,
             'remaining_quantity': item.quantity,
+            # What can still be bought from the live screen (live_stock).
+            'available_quantity': live_variant.quantity,
         })
 
         if sold_out:
@@ -4601,6 +4782,104 @@ def _resolve_variant(item, variant_id):
     return variant, None
 
 
+def abroad_consent_refusal(item, accepted):
+    """A reservation of an item shipped from abroad needs the buyer's tick on
+    «أعرف أن هذا طلب مسبق يصل خلال…» — the page shows the window, the tick
+    proves it was read. An older app never sends it, and gets a reason to
+    update rather than an order whose wait surprises the buyer."""
+    if not item.ships_from_abroad or accepted:
+        return None
+    return Response({
+        'success': False,
+        'code': 'abroad_terms_required',
+        'message': 'هذا المنتج يُشحن من %s ويصل خلال %s–%s يوماً — وافق على مدة الشحن لتحجزه'
+                   % (item.origin_country or 'الخارج', item.abroad_min_days, item.abroad_max_days),
+    }, status=status.HTTP_400_BAD_REQUEST)
+
+
+ABROAD_NOT_HERE = 'المنتجات المشحونة من الخارج تُباع بسعر ثابت فقط، لا بالمزاد ولا في البث'
+
+
+def stamp_abroad_arrival(reservation):
+    """Leaving the receiving point means it reached Iraq, whether or not the
+    seller pressed «وصلت العراق» first. Caller holds the row lock and has
+    already checked abroad_dispatch_refusal (so it was shipped)."""
+    if reservation.ships_from_abroad and not reservation.abroad_arrived_at:
+        reservation.abroad_arrived_at = timezone.now()
+        reservation.save(update_fields=['abroad_arrived_at'])
+
+
+def send_with_siblings(reservation, company, seller):
+    """يسلّم `reservation` لشركة التوصيل ومعه كل طلب يركب رحلته
+    (delivery_utils.merge_siblings): طلبات المشتري نفسه من البائع نفسه إلى
+    العنوان نفسه، ما لم يفصلها البائع.
+
+    يقفلها كلها بترتيب المعرّف — ضغطتان على طلبين من رحلة واحدة لا
+    تنتظر إحداهما الأخرى إلى الأبد — ثم يترك وراءه كل رفيق تغيّر في
+    الأثناء: أُلغي، أو خرج، أو فُصل، أو غيّر المشتري عنوانه. ولا يرسل إلا ما
+    `seller` بائعه: بعد تحويل الجملة يرى المالك والحائز الطلب نفسه، ولا
+    يرسل أحدهما طلبات الآخر الخاصة. وإن جاوز حجمها رحلة واحدة خرجت في
+    أقلّ عدد من الرحلات (pack_into_delivery_groups).
+
+    يُرجع (طلب توصيل `reservation`، عدد الطلبات المرسلة، عدد الرحلات، ما
+    أُعيد للمشتري من أجور)، أو None إن كان `reservation` نفسه قد خرج أو لم
+    يعد مدفوعاً. داخل transaction.atomic()."""
+    from .delivery_utils import merge_siblings
+
+    ids = [r.pk for r in merge_siblings(reservation)]
+    locked = list(Reservation.objects.select_for_update().filter(pk__in=ids).order_by('pk'))
+    sent = set(DeliveryOrder.objects.filter(reservation__in=locked, direction='outbound')
+               .values_list('reservation_id', flat=True))
+    tapped = next((r for r in locked if r.pk == reservation.pk), None)
+    if (tapped is None or tapped.status != 'completed' or tapped.pk in sent
+            or tapped.handed_over_at):
+        return None
+    group = [tapped] + [
+        r for r in locked
+        if r.pk != tapped.pk and r.status == 'completed' and r.pk not in sent
+        and not r.ship_separately and not r.handed_over_at
+        and r.delivery_location_id == tapped.delivery_location_id
+        and seller.pk in (r.item.owner_id, r.item.current_holder_id)
+    ]
+    for r in group:
+        stamp_abroad_arrival(r)
+    if len(group) == 1:
+        return create_outbound_delivery_order(tapped), 1, 1, Decimal('0.00')
+
+    orders, refunded = {}, Decimal('0.00')
+    trips = pack_into_delivery_groups(group, company.max_combined_units)
+    for trip in trips:
+        if len(trip) == 1:
+            orders[trip[0].pk] = create_outbound_delivery_order(trip[0])
+            continue
+        _batch, trip_orders, trip_refunded = combine_deliveries(trip, company)
+        refunded += trip_refunded
+        orders.update({o.reservation_id: o for o in trip_orders})
+    return orders[tapped.pk], len(group), len(trips), refunded
+
+
+def sent_together_message(count, trips):
+    """ما يُقال للبائع بعد الإرسال: كم طلباً خرج، وفي كم رحلة."""
+    if count == 1:
+        return 'تم إسناد التوصيل لشركة التوصيل'
+    others = count - 1
+    if others == 1:
+        along = 'مع منتج آخر'
+    elif others == 2:
+        along = 'مع منتجين آخرين'
+    elif others <= 10:
+        along = f'مع {others} منتجات أخرى'
+    else:
+        along = f'مع {others} منتجاً آخر'
+    if trips == 1:
+        how = 'برحلة واحدة وأجرة توصيل واحدة'
+    elif trips == 2:
+        how = 'في رحلتين لأن حجمها أكبر من رحلة واحدة'
+    else:
+        how = f'في {trips} رحلات لأن حجمها أكبر من رحلة واحدة'
+    return f'أُرسل {along} طلبها المشتري نفسه، {how}'
+
+
 class ReservationViewSet(mixins.RetrieveModelMixin,
                           mixins.UpdateModelMixin, mixins.ListModelMixin,
                           viewsets.GenericViewSet):
@@ -4745,6 +5024,13 @@ class ReservationViewSet(mixins.RetrieveModelMixin,
                         'success': False,
                         'message': 'المنتج غير متاح'
                     }, status=status.HTTP_400_BAD_REQUEST)
+
+                # Under the item lock: the seller may have just switched it to
+                # «يُشحن من الخارج» after the buyer opened the page.
+                refusal = abroad_consent_refusal(
+                    item, serializer.validated_data.get('abroad_terms_accepted'))
+                if refusal:
+                    return refusal
 
                 # Stock is checked on the combination being bought, not on the
                 # item's total: 20 in stock across four colours says nothing about
@@ -4953,6 +5239,7 @@ class ReservationViewSet(mixins.RetrieveModelMixin,
                     warranty_days=item.warranty_days,
                     platform_commission_percent=commission_percent,
                     platform_commission_amount=commission_amount_platform,
+                    abroad_terms_accepted_at=timezone.now() if item.ships_from_abroad else None,
                 )
 
             # Send notifications to seller and buyer
@@ -5024,6 +5311,15 @@ class ReservationViewSet(mixins.RetrieveModelMixin,
                 'message': 'انتهت مدة الحجز'
             }, status=status.HTTP_400_BAD_REQUEST)
 
+        # The seller switched the item to «يُشحن من الخارج» after this was
+        # reserved: the buyer agreed to a delivery in days, not weeks.
+        if reservation.item.ships_from_abroad and not reservation.ships_from_abroad:
+            return Response({
+                'success': False,
+                'code': 'abroad_terms_changed',
+                'message': 'صار هذا المنتج يُشحن من الخارج بعد حجزك — احجزه من جديد لترى مدة الشحن وتوافق عليها'
+            }, status=status.HTTP_400_BAD_REQUEST)
+
         # An open installment request means the admin may be activating the
         # plan at Qi right now. Paying from the wallet as well would leave a
         # live salary deduction behind an order that is already paid.
@@ -5057,7 +5353,7 @@ class ReservationViewSet(mixins.RetrieveModelMixin,
         if payment_type not in ('full', 'deposit'):
             return Response({
                 'success': False,
-                'message': 'payment_type must be "full" or "deposit"'
+                'message': 'اختر الدفع كاملاً أو العربون'
             }, status=status.HTTP_400_BAD_REQUEST)
 
         # A deposit order is finished by the courier who collects the rest; with
@@ -5318,7 +5614,13 @@ class ReservationViewSet(mixins.RetrieveModelMixin,
                 'message': 'سلّمت هذا الطلب للمشتري يداً بيد'
             }, status=status.HTTP_400_BAD_REQUEST)
 
-        if not get_active_delivery_company():
+        abroad_refusal = reservation.abroad_dispatch_refusal()
+        if abroad_refusal:
+            return Response({'success': False, 'message': abroad_refusal},
+                            status=status.HTTP_400_BAD_REQUEST)
+
+        company = get_active_delivery_company()
+        if not company:
             return Response({
                 'success': False,
                 'message': 'لا توجد شركة توصيل مُفعَّلة حالياً — أضِفها من لوحة الإدارة أولاً'
@@ -5329,25 +5631,64 @@ class ReservationViewSet(mixins.RetrieveModelMixin,
         try:
             with transaction.atomic():
                 # Under the lock: four taps at once each saw no order yet and
-                # sent four couriers, each to collect the cash.
-                reservation = Reservation.objects.select_for_update().select_related(
-                    'item', 'buyer', 'delivery_location').get(pk=reservation.pk)
-                if (reservation.status != 'completed'
-                        or reservation.delivery_orders.filter(direction='outbound').exists()):
+                # sent four couriers, each to collect the cash. The other
+                # orders of the same buyer ride along unless the seller split
+                # them off — see send_with_siblings.
+                sent = send_with_siblings(reservation, company, request.user)
+                if sent is None:
                     return Response({
                         'success': False,
                         'message': 'أُرسل الطلب للتوصيل مسبقاً'
                     }, status=status.HTTP_400_BAD_REQUEST)
-                delivery_order = create_outbound_delivery_order(reservation)
+                delivery_order, count, trips, refunded = sent
 
             return Response({
                 'success': True,
-                'message': 'تم إسناد التوصيل لشركة التوصيل',
-                'data': DeliveryOrderSerializer(delivery_order).data
+                'message': sent_together_message(count, trips),
+                # The tapped order's leg, as before — older apps read it.
+                'data': DeliveryOrderSerializer(delivery_order).data,
+                'sent_count': count,
+                'trips': trips,
+                'refunded_amount': str(refunded),
             }, status=status.HTTP_201_CREATED)
 
         except Exception:
             return server_error('تعذّر الإرسال للتوصيل')
+
+    @swagger_auto_schema(
+        operation_description="Seller splits a paid order off the buyer's other orders from the same "
+                              "store, so it ships on its own trip (`separately`: true, the default), "
+                              "or puts it back (`separately`: false)."
+    )
+    @action(detail=True, methods=['post'], url_path='ship-separately')
+    def ship_separately(self, request, pk=None):
+        """الدمج تلقائي (send_with_siblings)، والفصل قرار البائع: منتج كبير
+        يخرج مع سائق آخر، أو منتج جاهز لا ينتظر منتجاً لم يجهز بعد."""
+        raw = request.data.get('separately', True)
+        separately = raw if isinstance(raw, bool) else str(raw).strip().lower() not in (
+            'false', '0', 'no', '')
+        reservation = self.get_object()
+        if request.user.id not in (reservation.item.owner_id, reservation.item.current_holder_id):
+            return Response({'success': False, 'message': 'هذا الإجراء للبائع فقط'},
+                            status=status.HTTP_403_FORBIDDEN)
+        with transaction.atomic():
+            reservation = Reservation.objects.select_for_update().get(pk=reservation.pk)
+            if (reservation.status != 'completed' or reservation.handed_over_at
+                    or reservation.delivery_orders.filter(direction='outbound').exists()):
+                return Response({'success': False,
+                                 'message': 'يُفصل الطلب المدفوع الذي لم يخرج للتوصيل بعد فقط'},
+                                status=status.HTTP_400_BAD_REQUEST)
+            if reservation.ship_separately != separately:
+                reservation.ship_separately = separately
+                reservation.save(update_fields=['ship_separately'])
+
+        reservation = reservation_related(Reservation.objects).get(pk=reservation.pk)
+        return Response({
+            'success': True,
+            'message': ('سيخرج هذا المنتج للتوصيل وحده' if separately
+                        else 'عاد المنتج إلى طلب المشتري المدموج'),
+            'data': ReservationSerializer(reservation, context={'request': request}).data,
+        })
 
     @swagger_auto_schema(
         operation_description="Seller records handing a fully paid order to the buyer face to face."
@@ -5394,6 +5735,7 @@ class ReservationViewSet(mixins.RetrieveModelMixin,
             if refusal:
                 return Response({'success': False, 'message': refusal},
                                 status=status.HTTP_400_BAD_REQUEST)
+            stamp_abroad_arrival(reservation)
             reservation.handed_over_at = timezone.now()
             # A prepaid delivery fee paid for a trip that will not happen.
             # Left in, release_reservation_payment takes it off the pot and,
@@ -5421,6 +5763,100 @@ class ReservationViewSet(mixins.RetrieveModelMixin,
         return Response({
             'success': True,
             'message': f'سُجّل التسليم — يُحوَّل المبلغ إليك بعد {days} يوم إن لم يفتح المشتري نزاعاً',
+            'data': ReservationSerializer(reservation, context={'request': request}).data,
+        })
+
+    def _abroad_seller_reservation(self, request):
+        """The locked reservation if the caller is its seller and it is an
+        order from abroad still open; else (None, refusal Response)."""
+        reservation = self.get_object()
+        if request.user.id not in (reservation.item.owner_id, reservation.item.current_holder_id):
+            return None, Response({'success': False, 'message': 'هذا الإجراء للبائع فقط'},
+                                  status=status.HTTP_403_FORBIDDEN)
+        reservation = Reservation.objects.select_for_update().select_related(
+            'item', 'buyer').get(pk=reservation.pk)
+        if not reservation.ships_from_abroad:
+            return None, Response({'success': False, 'message': 'هذا الطلب ليس طلباً من الخارج'},
+                                  status=status.HTTP_400_BAD_REQUEST)
+        if reservation.status != 'completed' or reservation.payment_released_to_seller:
+            return None, Response({'success': False, 'message': 'يُسجَّل شحن الطلب المدفوع القائم فقط'},
+                                  status=status.HTTP_400_BAD_REQUEST)
+        return reservation, None
+
+    @swagger_auto_schema(
+        operation_description="Seller records that an order from abroad left the factory: "
+                              "`tracking_number` (required) and `carrier` (optional). "
+                              "Can be sent again to correct the tracking number until it reaches Iraq."
+    )
+    @action(detail=True, methods=['post'], url_path='abroad-shipped')
+    def abroad_shipped(self, request, pk=None):
+        """From here the buyer can no longer cancel alone — unless the order
+        outlives the seller's promise (Reservation.can_buyer_cancel). The
+        tracking number is what lets the buyer watch it in the meantime."""
+        tracking = ' '.join(str(request.data.get('tracking_number') or '').split())
+        carrier = ' '.join(str(request.data.get('carrier') or '').split())[:60]
+        if not 4 <= len(tracking) <= 64:
+            return Response({'success': False,
+                             'message': 'اكتب رقم التتبع كما أعطتك شركة الشحن'},
+                            status=status.HTTP_400_BAD_REQUEST)
+
+        with transaction.atomic():
+            reservation, refusal = self._abroad_seller_reservation(request)
+            if refusal:
+                return refusal
+            if reservation.abroad_arrived_at:
+                return Response({'success': False, 'message': 'وصل الطلب العراق، فلا يُعدَّل شحنه'},
+                                status=status.HTTP_400_BAD_REQUEST)
+            first_time = reservation.abroad_shipped_at is None
+            if first_time:
+                reservation.abroad_shipped_at = timezone.now()
+            reservation.abroad_tracking_number = tracking
+            reservation.abroad_carrier = carrier
+            reservation.save(update_fields=['abroad_shipped_at', 'abroad_tracking_number',
+                                            'abroad_carrier'])
+
+        from .notifications import notify_abroad_shipped
+        try:
+            notify_abroad_shipped(reservation, first_time)
+        except Exception as e:
+            logger.error(f"Failed to send abroad-shipped notification: {e}")
+
+        return Response({
+            'success': True,
+            'message': 'سُجّل الشحن وأُبلغ المشتري برقم التتبع' if first_time else 'حُدّث رقم التتبع',
+            'data': ReservationSerializer(reservation, context={'request': request}).data,
+        })
+
+    @swagger_auto_schema(
+        operation_description="Seller records that an order from abroad reached its receiving point in Iraq."
+    )
+    @action(detail=True, methods=['post'], url_path='abroad-arrived')
+    def abroad_arrived(self, request, pk=None):
+        """The goods are in Iraq: from here it is an ordinary paid order —
+        the seller sends it with the courier or hands it over, and the usual
+        handover reminder counts from now (tasks.remind_sellers_to_hand_over)."""
+        with transaction.atomic():
+            reservation, refusal = self._abroad_seller_reservation(request)
+            if refusal:
+                return refusal
+            if not reservation.abroad_shipped_at:
+                return Response({'success': False, 'message': reservation.abroad_dispatch_refusal()},
+                                status=status.HTTP_400_BAD_REQUEST)
+            if reservation.abroad_arrived_at:
+                return Response({'success': False, 'message': 'سُجّل وصول الطلب مسبقاً'},
+                                status=status.HTTP_400_BAD_REQUEST)
+            reservation.abroad_arrived_at = timezone.now()
+            reservation.save(update_fields=['abroad_arrived_at'])
+
+        from .notifications import notify_abroad_arrived
+        try:
+            notify_abroad_arrived(reservation)
+        except Exception as e:
+            logger.error(f"Failed to send abroad-arrived notification: {e}")
+
+        return Response({
+            'success': True,
+            'message': 'سُجّل وصول الطلب — أرسله الآن مع شركة التوصيل',
             'data': ReservationSerializer(reservation, context={'request': request}).data,
         })
 
@@ -5479,6 +5915,10 @@ class ReservationViewSet(mixins.RetrieveModelMixin,
                     'success': False,
                     'message': f'الحجز #{r.id} أُرسل للتوصيل مسبقاً'
                 }, status=status.HTTP_400_BAD_REQUEST)
+            abroad_refusal = r.abroad_dispatch_refusal()
+            if abroad_refusal:
+                return Response({'success': False, 'message': f'الحجز #{r.id}: {abroad_refusal}'},
+                                status=status.HTTP_400_BAD_REQUEST)
 
         first = reservations[0]
         if any(r.buyer_id != first.buyer_id or r.delivery_location_id != first.delivery_location_id
@@ -5508,6 +5948,8 @@ class ReservationViewSet(mixins.RetrieveModelMixin,
                         'success': False,
                         'message': 'تغيّرت حالة بعض الطلبات — حدّث الصفحة'
                     }, status=status.HTTP_400_BAD_REQUEST)
+                for r in locked:
+                    stamp_abroad_arrival(r)
                 results = [combine_deliveries(group, company) for group in groups]
         except Exception:
             return server_error('فشل دمج التوصيل')
@@ -5580,6 +6022,15 @@ class ReservationViewSet(mixins.RetrieveModelMixin,
                 }, status=status.HTTP_400_BAD_REQUEST)
         else:
             # Buyer cancellation rules (unchanged)
+            if not reservation.can_buyer_cancel() and reservation.abroad_refund_from \
+                    and reservation.abroad_stage in ('shipped', 'arrived'):
+                return Response({
+                    'success': False,
+                    'code': 'abroad_shipped',
+                    'message': 'شُحن طلبك من الخارج، فلا يُلغى الآن. إن لم يصلك حتى %s '
+                               'تستطيع إلغاءه واسترداد مالك كاملاً'
+                               % timezone.localdate(reservation.abroad_refund_from).strftime('%Y/%m/%d')
+                }, status=status.HTTP_400_BAD_REQUEST)
             if not reservation.can_buyer_cancel():
                 return Response({
                     'success': False,
@@ -6981,6 +7432,11 @@ class RepresentativeViewSet(viewsets.ModelViewSet):
                         'message': 'المنتج غير متاح للحجز'
                     }, status=status.HTTP_400_BAD_REQUEST)
 
+                refusal = abroad_consent_refusal(
+                    item, serializer.validated_data.get('abroad_terms_accepted'))
+                if refusal:
+                    return refusal
+
                 # The combination the buyer picked, as in create_reservation:
                 # this path sold the default one at the listing price.
                 variant, variant_error = _resolve_variant(
@@ -7043,6 +7499,7 @@ class RepresentativeViewSet(viewsets.ModelViewSet):
                     commission_amount=commission_amount,
                     platform_commission_percent=platform_percent,
                     platform_commission_amount=platform_amount,
+                    abroad_terms_accepted_at=timezone.now() if item.ships_from_abroad else None,
                 )
 
                 # === NEW: Create pending commission transaction for representative ===
@@ -7193,7 +7650,7 @@ class RepresentativeViewSet(viewsets.ModelViewSet):
                 'item_title': representative_assignment.item.title,
                 'commission_percentage': str(representative_assignment.commission_percentage),
                 'purchase_endpoint': purchase_url,
-                'message': 'Share this endpoint with buyers to get commission on their purchases'
+                'message': 'شارك هذا الرابط مع المشترين لتحصل على عمولة من مشترياتهم'
             }
         })
 
@@ -7207,7 +7664,7 @@ class RepresentativeViewSet(viewsets.ModelViewSet):
     def _closed(self, use):
         return Response({
             'success': False,
-            'message': f'Use {use} instead',
+            'message': 'هذه العملية غير متاحة بهذه الطريقة',
         }, status=status.HTTP_405_METHOD_NOT_ALLOWED)
 
     def create(self, request, *args, **kwargs):
@@ -7288,7 +7745,7 @@ class ItemTransferViewSet(viewsets.ModelViewSet):
     def _closed(self):
         return Response({
             'success': False,
-            'message': 'Use create_agreement/, approve/, reject/, cancel/ or complete/',
+            'message': 'هذه العملية غير متاحة بهذه الطريقة',
         }, status=status.HTTP_405_METHOD_NOT_ALLOWED)
 
     def create(self, request, *args, **kwargs):
@@ -8067,7 +8524,7 @@ class ChatViewSet(viewsets.ModelViewSet):
 
         return Response({
             'success': True,
-            'message': f'{updated_count} messages marked as read'
+            'message': f'عُلّمت {updated_count} رسالة كمقروءة'
         })
 
     @swagger_auto_schema(
@@ -8234,7 +8691,7 @@ class MessageViewSet(viewsets.ModelViewSet):
         """Direct message creation isn't supported — use chat.send_message"""
         return Response({
             'success': False,
-            'message': 'Use /chats/{id}/send_message/ to send a message'
+            'message': 'هذه العملية غير متاحة بهذه الطريقة'
         }, status=status.HTTP_405_METHOD_NOT_ALLOWED)
 
     @swagger_auto_schema(
@@ -9269,7 +9726,7 @@ class UserStoreViewSet(viewsets.ModelViewSet):
         if is_active is None:
             return Response({
                 'success': False,
-                'message': 'is_active field is required'
+                'message': 'حدّد إن كان المتجر مفتوحاً أو مغلقاً'
             }, status=status.HTTP_400_BAD_REQUEST)
 
         # bool('false') is True: a form-encoded "false" opened the store.
@@ -9287,11 +9744,11 @@ class UserStoreViewSet(viewsets.ModelViewSet):
                 from .services.moderation import close_store
                 close_store(store)
 
-            status_text = 'activated' if is_active else 'deactivated'
+            status_text = 'فُتح المتجر' if is_active else 'أُغلق المتجر'
 
             return Response({
                 'success': True,
-                'message': f'Store {status_text} successfully',
+                'message': status_text,
                 'data': UserStoreSerializer(store).data
             }, status=status.HTTP_200_OK)
 

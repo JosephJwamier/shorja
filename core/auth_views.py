@@ -93,9 +93,9 @@ class RegisterView(generics.CreateAPIView):
                 'access': str(refresh.access_token),
             },
             'message': (
-                'Registration successful. Please verify your email.'
+                'تم إنشاء الحساب. أكّد بريدك الإلكتروني'
                 if user.email else
-                'Registration successful. Please verify your phone number.'
+                'تم إنشاء الحساب. أكّد رقم هاتفك'
             ),
             'has_default_location': default_location is not None,  # NEW
             'location_id': default_location.id if default_location else None  # NEW
@@ -124,12 +124,12 @@ class LoginView(generics.GenericAPIView):
 
         if user is None:
             return Response({
-                'error': 'Invalid credentials'
+                'error': 'اسم المستخدم أو كلمة المرور غير صحيحة'
             }, status=status.HTTP_401_UNAUTHORIZED)
 
         if not user.is_active:
             return Response({
-                'error': 'Account is disabled'
+                'error': 'هذا الحساب موقوف'
             }, status=status.HTTP_403_FORBIDDEN)
 
         # A correct password that today's policy rejects no longer opens the
@@ -183,18 +183,18 @@ class LogoutView(generics.GenericAPIView):
             token.blacklist()
 
             return Response(
-                {'message': 'Logout successful'},
+                {'message': 'تم تسجيل الخروج'},
                 status=status.HTTP_205_RESET_CONTENT
             )
 
         except TokenError:
             return Response(
-                {'error': 'Invalid or expired token'},
+                {'error': 'انتهت صلاحية الجلسة أو أنها غير صالحة'},
                 status=status.HTTP_400_BAD_REQUEST
             )
         except Exception as e:
             return Response(
-                {'error': 'Logout failed'},
+                {'error': 'تعذّر تسجيل الخروج'},
                 status=status.HTTP_400_BAD_REQUEST
             )
 
@@ -229,13 +229,13 @@ class VerifyEmailView(generics.GenericAPIView):
         code = request.data.get('code', '')
 
         if user.email_verified:
-            return Response({'message': 'Email already verified'})
+            return Response({'message': 'البريد الإلكتروني مؤكَّد مسبقاً'})
 
         # Counted before it is judged, so parallel guesses are counted too.
         key = self._failures_key(user)
         if not take_attempt(key, self.MAX_FAILURES, 15 * 60):
             user.clear_verification_code()
-            return Response({'error': 'Invalid or expired code'},
+            return Response({'error': 'الرمز غير صحيح أو انتهت صلاحيته'},
                             status=status.HTTP_400_BAD_REQUEST)
 
         if user.check_verification_code('email', code):
@@ -243,7 +243,7 @@ class VerifyEmailView(generics.GenericAPIView):
             user.save(update_fields=['email_verified'])
             user.clear_verification_code()
             cache.delete(self._failures_key(user))
-            return Response({'message': 'Email verified successfully'})
+            return Response({'message': 'تم تأكيد البريد الإلكتروني'})
 
         # A six-digit code with no limit is a code anyone can find: the caller
         # is signed in, so nothing else slows them down, and a verified email
@@ -257,7 +257,7 @@ class VerifyEmailView(generics.GenericAPIView):
                 user.clear_verification_code()
 
         return Response({
-            'error': 'Invalid or expired code'
+            'error': 'الرمز غير صحيح أو انتهت صلاحيته'
         }, status=status.HTTP_400_BAD_REQUEST)
 
     MAX_FAILURES = 5
@@ -276,7 +276,7 @@ class ResendVerificationView(APIView):
 
         if user.email_verified:
             return Response({
-                'message': 'Email already verified'
+                'message': 'البريد الإلكتروني مؤكَّد مسبقاً'
             }, status=status.HTTP_400_BAD_REQUEST)
 
         # 503 لا 502 حين تكون الراية مطفأة: «حاول لاحقاً» وعدٌ كاذب — لن
@@ -292,10 +292,10 @@ class ResendVerificationView(APIView):
         sent = send_email_verification_code(user)
         if not sent:
             return Response({
-                'error': 'Failed to send verification email — try again later'
+                'error': 'تعذّر إرسال رسالة التأكيد — حاول لاحقاً'
             }, status=status.HTTP_502_BAD_GATEWAY)
 
-        return Response({'message': 'Verification email sent'})
+        return Response({'message': 'أُرسلت رسالة التأكيد'})
 
 
 class ChangePasswordView(APIView):
@@ -317,7 +317,7 @@ class ChangePasswordView(APIView):
                             status=status.HTTP_429_TOO_MANY_REQUESTS)
         if not right:
             return Response({
-                'error': 'Old password is incorrect'
+                'error': 'كلمة المرور الحالية غير صحيحة'
             }, status=status.HTTP_400_BAD_REQUEST)
 
         error = password_error(new_password, user=user)
@@ -333,7 +333,7 @@ class ChangePasswordView(APIView):
             revoke_refresh_tokens(user)
             tokens = fresh_token_pair(user)
 
-        return Response({'message': 'Password changed successfully', **tokens})
+        return Response({'message': 'تم تغيير كلمة المرور', **tokens})
 
 
 class ResetPasswordView(APIView):
@@ -390,7 +390,7 @@ class ResetPasswordView(APIView):
             pass
 
         return Response({
-            'message': 'If your email is registered, you will receive a password reset code'
+            'message': 'إن كان بريدك مسجّلاً فستصلك رسالة فيها رمز إعادة تعيين كلمة المرور'
         })
 
 
@@ -415,12 +415,12 @@ class ResetPasswordConfirmView(APIView):
             user = User.objects.get(email=email)
         except User.DoesNotExist:
             return Response({
-                'error': 'Invalid or expired code'
+                'error': 'الرمز غير صحيح أو انتهت صلاحيته'
             }, status=status.HTTP_400_BAD_REQUEST)
 
         if not user.check_verification_code('password_reset', code):
             return Response({
-                'error': 'Invalid or expired code'
+                'error': 'الرمز غير صحيح أو انتهت صلاحيته'
             }, status=status.HTTP_400_BAD_REQUEST)
 
         new_password = serializer.validated_data['new_password']
@@ -437,7 +437,7 @@ class ResetPasswordConfirmView(APIView):
             # sign every device out, including whoever is using it.
             revoke_refresh_tokens(user)
 
-        return Response({'message': 'Password reset successful'})
+        return Response({'message': 'تمت إعادة تعيين كلمة المرور'})
 
 
 class UserProfileView(generics.RetrieveAPIView):
@@ -464,14 +464,14 @@ def verify_firebase_token(id_token):
     from .firebase import get_firebase_app, FIREBASE_AVAILABLE
 
     if not FIREBASE_AVAILABLE or get_firebase_app() is None:
-        return None, Response({'error': 'Firebase is not configured on the server'},
+        return None, Response({'error': 'تسجيل الدخول بهذه الطريقة غير متاح حالياً'},
                               status=status.HTTP_503_SERVICE_UNAVAILABLE)
     from firebase_admin import auth as firebase_auth
     try:
         return firebase_auth.verify_id_token(id_token), None
     except Exception as e:
         logger.warning(f"Firebase token verification failed: {e}")
-        return None, Response({'error': 'Invalid or expired token'},
+        return None, Response({'error': 'انتهت صلاحية الجلسة أو أنها غير صالحة'},
                               status=status.HTTP_401_UNAUTHORIZED)
 
 
@@ -575,7 +575,7 @@ class SocialLoginView(APIView):
     def post(self, request):
         id_token = request.data.get('id_token')
         if not id_token:
-            return Response({'error': 'id_token is required'},
+            return Response({'error': 'تعذّر التحقق من الحساب، حاول مرة أخرى'},
                             status=status.HTTP_400_BAD_REQUEST)
 
         decoded, error = verify_firebase_token(id_token)
@@ -636,7 +636,7 @@ class SocialAttachPhoneView(APIView):
         phone_id_token = request.data.get('phone_id_token')
         if not id_token or not phone_id_token:
             return Response(
-                {'error': 'id_token and phone_id_token are both required'},
+                {'error': 'يجب التحقق من الحساب ومن رقم الهاتف معاً'},
                 status=status.HTTP_400_BAD_REQUEST)
 
         social, error = verify_firebase_token(id_token)
@@ -650,7 +650,7 @@ class SocialAttachPhoneView(APIView):
         # cannot stand in for the SMS step.
         canonical = to_e164(phone_token.get('phone_number'))
         if not canonical:
-            return Response({'error': 'This sign-in carries no verified phone number'},
+            return Response({'error': 'لم يُتحقَّق من رقم الهاتف'},
                             status=status.HTTP_400_BAD_REQUEST)
 
         uid = social['uid']
@@ -738,7 +738,7 @@ class FirebaseCustomTokenView(APIView):
 
         if not FIREBASE_AVAILABLE or get_firebase_app() is None:
             return Response({
-                'error': 'Firebase is not configured on the server'
+                'error': 'تسجيل الدخول بهذه الطريقة غير متاح حالياً'
             }, status=status.HTTP_503_SERVICE_UNAVAILABLE)
 
         try:
@@ -748,5 +748,5 @@ class FirebaseCustomTokenView(APIView):
         except Exception as e:
             logger.error(f"Failed to mint Firebase custom token for user {request.user.id}: {e}")
             return Response({
-                'error': 'Failed to generate Firebase token'
+                'error': 'تعذّر إكمال تسجيل الدخول، حاول مرة أخرى'
             }, status=status.HTTP_500_INTERNAL_SERVER_ERROR)

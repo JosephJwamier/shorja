@@ -1936,6 +1936,8 @@ def remind_sellers_to_hand_over():
         # النافذة. تأخيرُ تذكير أهون من إيقاظ تاجر.
         return "Outside the reminder window - nothing sent"
 
+    from django.db.models import Q
+
     hours = getattr(settings, 'SELLER_HANDOVER_REMINDER_HOURS', 24)
     cutoff = timezone.now() - timedelta(hours=hours)
 
@@ -1943,10 +1945,13 @@ def remind_sellers_to_hand_over():
         Reservation.objects
         .filter(
             status='completed',          # دفع المشتري، فالدور على البائع
-            completed_at__lte=cutoff,
             handover_reminder_sent_at__isnull=True,
             handed_over_at__isnull=True,  # سلّمه البائع يداً بيد
         )
+        # الطلب من الخارج ليس في يد البائع بعد الدفع بيوم: مهلته تبدأ حين
+        # يصل العراق. قبل ذلك تنبيهاته في send_abroad_order_notices.
+        .filter(Q(ships_from_abroad=False, completed_at__lte=cutoff)
+                | Q(ships_from_abroad=True, abroad_arrived_at__lte=cutoff))
         # سُلّم فعلاً: أي طلب توصيل صادر من البائع يُسقط التذكير.
         .exclude(delivery_orders__direction='outbound')
         .select_related('item', 'item__owner', 'buyer')
@@ -1968,3 +1973,89 @@ def remind_sellers_to_hand_over():
 
     logger.info("remind_sellers_to_hand_over: %s reminder(s) sent", sent)
     return f"Sent {sent} handover reminder(s)"
+
+
+def abroad_notices_due(reservation, now):
+    """أيّ تنبيهات الطلب من الخارج حان وقتها ولم تُرسَل، بالترتيب.
+
+    أربعة، كلٌّ مرّة واحدة في عمر الطلب (abroad_notices يحفظ ما خرج):
+      ship_reminder — للبائع قبل نهاية مهلة الشحن بيومين.
+      not_shipped   — للطرفين عند نهايتها بلا شحن.
+      due           — للطرفين يوم ينقضي أقصى ما وعد به البائع.
+      late          — للطرفين يوم يصير الاسترداد متاحاً.
+
+    إن فات أكثر من تنبيه معاً (توقّف العامل أياماً) يُرسَل آخرها وحده،
+    ويُعلَّم ما قبله مُرسلاً: «سيصير الاسترداد متاحاً» بعد أن صار متاحاً
+    رسالةٌ كاذبة. فالدالة تُرجع (ما يُرسَل، ما يُعلَّم)."""
+    from django.conf import settings
+
+    stage = reservation.abroad_stage
+    sent = reservation.abroad_notices or {}
+    due = []
+    if stage == 'awaiting_shipment' and reservation.abroad_ship_by:
+        if now >= reservation.abroad_ship_by - timedelta(days=min(2, settings.ABROAD_SHIP_DAYS)):
+            due.append('ship_reminder')
+        if now >= reservation.abroad_ship_by:
+            due.append('not_shipped')
+    if stage in ('awaiting_shipment', 'shipped', 'arrived') and reservation.abroad_due_at:
+        if now >= reservation.abroad_due_at:
+            due.append('due')
+        if reservation.abroad_is_late(now):
+            due.append('late')
+    pending = [k for k in due if k not in sent]
+    if not pending:
+        return None, []
+    # الأحدث يغني عمّا قبله: «تستطيع الاسترداد» تقول كل ما قالته «تأخّر
+    # طلبك» و«لم يُشحن بعد».
+    if 'late' in pending:
+        return 'late', pending
+    if 'due' in pending:
+        return 'due', pending
+    return pending[-1], pending
+
+
+@shared_task
+def send_abroad_order_notices():
+    """تنبيهات الطلبات من الخارج المدفوعة التي لم تصل المشتري بعد.
+
+    مسحٌ يومي لا مؤقّت لكل طلب، للأسباب نفسها في remind_sellers_to_hand_over:
+    مؤقّت بعد سبعة أيام أو خمسة وأربعين يضيع بإعادة تشغيل العامل، والمسح
+    يلتقط ما فات.
+    """
+    from .models import Reservation
+    from . import notifications
+
+    senders = {
+        'ship_reminder': notifications.notify_abroad_ship_reminder,
+        'not_shipped': notifications.notify_abroad_not_shipped,
+        'due': notifications.notify_abroad_due,
+        'late': notifications.notify_abroad_late,
+    }
+    now = timezone.now()
+    open_orders = (
+        Reservation.objects
+        .filter(status='completed', ships_from_abroad=True,
+                payment_released_to_seller=False, handed_over_at__isnull=True)
+        .select_related('item', 'item__owner', 'buyer')
+        .prefetch_related('delivery_orders')
+        .order_by('completed_at')[:1000]
+    )
+
+    sent = 0
+    for reservation in open_orders:
+        kind, settled = abroad_notices_due(reservation, now)
+        if kind is None:
+            continue
+        try:
+            senders[kind](reservation)
+        except Exception:
+            logger.exception("abroad notice %s failed for reservation %s", kind, reservation.pk)
+            continue  # بلا ختم: يُعاد غداً
+        notices = dict(reservation.abroad_notices or {})
+        for key in settled:
+            notices[key] = now.isoformat()
+        Reservation.objects.filter(pk=reservation.pk).update(abroad_notices=notices)
+        sent += 1
+
+    logger.info("send_abroad_order_notices: %s notice(s) sent", sent)
+    return f"Sent {sent} abroad notice(s)"

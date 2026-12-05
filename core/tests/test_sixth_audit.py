@@ -256,11 +256,16 @@ def test_held_money_survives_reseller_ban(w):
 
 
 def test_quantity_edit_below_sold(w):
-    """Rep-held pieces must survive the seller editing the stock."""
+    """Rep-held pieces must survive the seller editing the stock, and an
+    expiring order must not bring an archived item back."""
     a = Representative.objects.create(item=w.item, owner=w.seller, representative=w.rep, commission_percentage=1, status='accepted')
     api(w.buyer).post(f'/api/representatives/{a.id}/create_reservation_for_buyer/', {'item_id': w.item.id, 'quantity': 4}, format='json')
     Reservation.objects.update(expires_at=timezone.now() - timedelta(hours=1))
-    api(w.seller).delete(f'/api/items/{w.item.id}/')
+    # The owner can no longer delete under an open order (My Products,
+    # 2026-12-04); an admin still archives through archive_item.
+    assert api(w.seller).delete(f'/api/items/{w.item.id}/').status_code == 400
+    from core.services.moderation import archive_item
+    archive_item(w.item, reason='test', actor=None)
     from core.tasks import process_expired_reservations
     process_expired_reservations()
     i = Item.objects.get(pk=w.item.pk)

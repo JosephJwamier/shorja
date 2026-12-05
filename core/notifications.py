@@ -1222,10 +1222,12 @@ def notify_seller_to_hand_over(reservation):
     seller = reservation.item.owner
     item_title = bidi_isolate(reservation.item.title)
 
+    since = ('وصل العراق منذ أكثر من يوم' if reservation.ships_from_abroad
+             else 'مدفوع منذ أكثر من يوم')
     notify_push(
         seller,
         'سلّم طلبك للمشتري',
-        f'طلب "{item_title}" مدفوع منذ أكثر من يوم ولم يُسلَّم بعد — '
+        f'طلب "{item_title}" {since} ولم يُسلَّم بعد — '
         'أرسله مع شركة التوصيل، أو سجّل تسليمه يداً بيد من صفحة الطلب.',
         data={'type': 'handover_reminder', 'reservation_id': str(reservation.id)},
     )
@@ -1250,6 +1252,122 @@ def notify_seller_to_hand_over(reservation):
     except WevlixError as e:
         logger.warning('handover reminder WhatsApp failed for %s: %s',
                        reservation.id, e)
+
+
+# =============================================================================
+# الطلب من الخارج
+# -----------------------------------------------------------------------------
+# كلها إشعارات فورية تفتح صفحة الطلب (reservation_id). لا واتساب: لا قالب
+# معتمداً لها عند Meta، والمهل هنا بالأيام فالإشعار يكفي.
+# =============================================================================
+
+def _day(dt):
+    from django.utils import timezone
+    return timezone.localdate(dt).strftime('%Y/%m/%d')
+
+
+def _abroad_data(reservation, kind):
+    return {'type': kind, 'reservation_id': str(reservation.id)}
+
+
+def notify_abroad_shipped(reservation, first_time=True):
+    """للمشتري: خرج طلبه من البلد المصدر، ومعه رقم التتبع."""
+    from datetime import timedelta
+
+    title = bidi_isolate(reservation.item.title)
+    tracking = reservation.abroad_tracking_number
+    if reservation.abroad_carrier:
+        tracking = f'{tracking} ({reservation.abroad_carrier})'
+    if not first_time:
+        notify_push(reservation.buyer, 'تحدّث رقم تتبع طلبك',
+                    f'رقم تتبع "{title}" الجديد: {tracking}',
+                    data=_abroad_data(reservation, 'abroad_shipped'))
+        return
+    by = ''
+    if reservation.completed_at and reservation.abroad_max_days:
+        by = ' يصلك تقريباً حتى %s.' % _day(
+            reservation.completed_at + timedelta(days=reservation.abroad_max_days))
+    notify_push(
+        reservation.buyer,
+        'شُحن طلبك من %s' % (reservation.origin_country or 'الخارج'),
+        f'"{title}" في الطريق. رقم التتبع: {tracking}.{by}',
+        data=_abroad_data(reservation, 'abroad_shipped'),
+    )
+
+
+def notify_abroad_arrived(reservation):
+    """للمشتري: البضاعة في العراق، والخطوة التالية شركة التوصيل."""
+    title = bidi_isolate(reservation.item.title)
+    notify_push(
+        reservation.buyer, 'وصل طلبك إلى العراق',
+        f'وصل "{title}" إلى العراق، ويُسلَّم لشركة التوصيل قريباً.',
+        data=_abroad_data(reservation, 'abroad_arrived'),
+    )
+
+
+def notify_abroad_ship_reminder(reservation):
+    """للبائع، قبل نهاية مهلة الشحن بيومين: سجّل الشحن برقم التتبع."""
+    title = bidi_isolate(reservation.item.title)
+    notify_push(
+        reservation.item.owner, 'سجّل شحن طلبك',
+        f'طلب "{title}" مدفوع ولم يُسجَّل شحنه بعد. سجّله برقم التتبع حال شحنه — '
+        'قبل ذلك يستطيع المشتري إلغاءه واسترداد ماله.',
+        data=_abroad_data(reservation, 'abroad_ship_reminder'),
+    )
+
+
+def notify_abroad_not_shipped(reservation):
+    """للمشتري، بعد مهلة الشحن: البائع لم يشحن، والقرار له."""
+    from django.conf import settings
+
+    title = bidi_isolate(reservation.item.title)
+    notify_push(
+        reservation.buyer, 'لم يُشحن طلبك بعد',
+        f'مرّت {settings.ABROAD_SHIP_DAYS} أيام ولم يسجّل البائع شحن "{title}". '
+        'تستطيع انتظاره، أو إلغاءه من صفحة الطلب واسترداد مالك كاملاً.',
+        data=_abroad_data(reservation, 'abroad_not_shipped'),
+    )
+    notify_push(
+        reservation.item.owner, 'المشتري ينتظر الشحن',
+        f'مرّت {settings.ABROAD_SHIP_DAYS} أيام على دفع "{title}" بلا شحن مسجَّل، '
+        'وأُبلغ المشتري أنه يستطيع الإلغاء.',
+        data=_abroad_data(reservation, 'abroad_not_shipped'),
+    )
+
+
+def notify_abroad_due(reservation):
+    """للطرفين، يوم ينقضي أقصى ما وعد به البائع: كم بقي قبل الاسترداد."""
+    title = bidi_isolate(reservation.item.title)
+    refund_from = _day(reservation.abroad_refund_from)
+    notify_push(
+        reservation.buyer, 'تأخّر طلبك عن موعده',
+        f'تجاوز "{title}" أقصى مدة وعد بها البائع. إن لم يصلك حتى {refund_from} '
+        'تستطيع إلغاءه واسترداد مالك كاملاً.',
+        data=_abroad_data(reservation, 'abroad_due'),
+    )
+    notify_push(
+        reservation.item.owner, 'تجاوز طلبك المدة التي وعدت بها',
+        f'وعدت بوصول "{title}" خلال {reservation.abroad_max_days} يوماً وانقضت. '
+        f'إن لم يصل المشتري حتى {refund_from} يستطيع إلغاءه واسترداد ماله.',
+        data=_abroad_data(reservation, 'abroad_due'),
+    )
+
+
+def notify_abroad_late(reservation):
+    """للطرفين، يوم يصير الاسترداد متاحاً."""
+    title = bidi_isolate(reservation.item.title)
+    notify_push(
+        reservation.buyer, 'تستطيع استرداد مالك',
+        f'تأخّر "{title}" عن وعد البائع. ألغِه الآن من صفحة الطلب واسترد مالك كاملاً، '
+        'أو انتظره إن شئت.',
+        data=_abroad_data(reservation, 'abroad_late'),
+    )
+    notify_push(
+        reservation.item.owner, 'صار المشتري يستطيع الإلغاء',
+        f'تأخّر "{title}" عن المدة التي وعدت بها، وصار المشتري يستطيع إلغاءه '
+        'واسترداد ماله. إن كان وصل فأرسله الآن مع شركة التوصيل.',
+        data=_abroad_data(reservation, 'abroad_late'),
+    )
 
 
 # =============================================================================

@@ -372,7 +372,7 @@ def complete_reservation(reservation, payment_type):
 
     locked = _lock_reservation(reservation)
     if locked.status != 'pending':
-        raise ValueError("Reservation is %s, not pending" % locked.status)
+        raise ValueError("لم يعد هذا الحجز بانتظار الدفع")
     # Continue on the caller's instance so its in-memory fields (a delivery
     # location attached moments ago) are what get saved.
     reservation.status = locked.status

@@ -61,6 +61,13 @@ def resolve_pickup(item):
     `custodian` is None whenever the owner is holding their own goods.
     """
     contact = item.current_holder or item.owner
+    # Shipped from abroad: the goods land at the seller's receiving point in
+    # Iraq (an agent or a warehouse), never at the store's own address — the
+    # driver goes there, and the fee is priced from its governorate.
+    if item.ships_from_abroad:
+        receiving = item.abroad_receiving_location
+        if receiving is not None and receiving.is_active:
+            return receiving, None, contact
     transfer = (
         item.acquired_via_transfer
         .filter(status='active')
@@ -266,6 +273,73 @@ def combine_deliveries(reservations, company):
         orders.append(order)
 
     return batch, orders, total_refunded
+
+
+def merge_key(reservation, pickup_cache=None):
+    """أيّ رحلة توصيل يركبها هذا الطلب، أو None إن لم يكن ينتظر رحلة.
+
+    طلبات المشتري نفسه من البائع نفسه، إلى العنوان نفسه، تُستلم من المكان
+    نفسه — تخرج معاً: سائق واحد وأجرة واحدة. والمفتاح يقول هذا بالضبط،
+    فطلبان بمفتاح واحد رحلة واحدة. مكان الاستلام جزء منه لأن بضاعة البائع
+    الواحد قد تكون في مخزنين (عند خازن بعد تحويل جملة، أو في نقطة استلام
+    طلبات الخارج): رحلة واحدة لا تمرّ على مكانين بأجرة واحدة.
+
+    لا مفتاح إلا للطلب المدفوع الذي لم يخرج بعد — لا شيء غيره يلحق برحلة.
+    ويتجاهل ship_separately عمداً: الطلب المفصول يبقى يعرف رحلته، فيعرض
+    التطبيق «إعادة الدمج» عليه حين يكون له رفاق.
+
+    `pickup_cache` (قاموس بمعرّف المنتج) يوفّر حساب مكان الاستلام حين يسأل
+    طلب واحد عن طلبات كثيرة للمنتج نفسه.
+    """
+    if (reservation.status != 'completed' or not reservation.delivery_location_id
+            or reservation.handed_over_at or reservation.abroad_dispatch_refusal()):
+        return None
+    if any(o.direction == 'outbound' for o in reservation.delivery_orders.all()):
+        return None
+    item = reservation.item
+    if pickup_cache is not None and item.pk in pickup_cache:
+        pickup = pickup_cache[item.pk]
+    else:
+        pickup = resolve_pickup(item)[0]
+        if pickup_cache is not None:
+            pickup_cache[item.pk] = pickup
+    if pickup is None:
+        return None
+    seller_id = item.current_holder_id or item.owner_id
+    return f'{seller_id}-{reservation.buyer_id}-{reservation.delivery_location_id}-{pickup.pk}'
+
+
+def merge_siblings(reservation):
+    """الطلبات التي تخرج مع `reservation` في رحلة واحدة، وهو أولها.
+
+    [reservation] وحده إن لم يكن له مفتاح أو فصله البائع. بلا قفل:
+    send_to_delivery يقفلها كلها ثم ينظر فيها مرة ثانية.
+    """
+    from django.db.models import Q
+
+    from .models import Reservation
+
+    if reservation.ship_separately:
+        return [reservation]
+    cache = {}
+    key = merge_key(reservation, cache)
+    if key is None:
+        return [reservation]
+    seller_id = reservation.item.current_holder_id or reservation.item.owner_id
+    candidates = (
+        Reservation.objects
+        .filter(status='completed', buyer_id=reservation.buyer_id,
+                delivery_location_id=reservation.delivery_location_id,
+                ship_separately=False, handed_over_at__isnull=True)
+        .filter(Q(item__current_holder_id=seller_id)
+                | Q(item__current_holder__isnull=True, item__owner_id=seller_id))
+        .exclude(pk=reservation.pk)
+        .exclude(delivery_orders__direction='outbound')
+        .select_related('item', 'buyer', 'delivery_location')
+        .prefetch_related('delivery_orders')
+        .order_by('pk')
+    )
+    return [reservation] + [r for r in candidates if merge_key(r, cache) == key]
 
 
 def presume_receipt(reservation):

@@ -10,7 +10,9 @@ import logging
 import sys
 
 from django.db import IntegrityError
+from django.http import Http404
 from rest_framework import status
+from rest_framework.exceptions import NotFound, Throttled
 from rest_framework.response import Response
 from rest_framework.views import exception_handler
 
@@ -32,9 +34,31 @@ def _already_there():
                     status=status.HTTP_400_BAD_REQUEST)
 
 
+def throttled_text(wait):
+    """DRF's own Arabic for a throttle reads «تم حد الطلب. متوقع التوفر خلال
+    30 ثواني» — say it the way a person would, in minutes past one."""
+    if not wait:
+        return 'محاولات كثيرة، انتظر قليلاً ثم حاول مرة أخرى'
+    wait = int(wait)
+    if wait < 60:
+        return f'محاولات كثيرة، حاول بعد {wait} ثانية'
+    minutes = -(-wait // 60)
+    return f'محاولات كثيرة، حاول بعد {minutes} دقيقة'
+
+
 def handler(exc, context):
     """REST_FRAMEWORK['EXCEPTION_HANDLER']."""
-    return _already_there() if is_duplicate(exc) else exception_handler(exc, context)
+    if is_duplicate(exc):
+        return _already_there()
+    if isinstance(exc, Http404):
+        # get_object_or_404 says «No Item matches the given query.» — English
+        # and naming the model. DRF passes that text through as it is; its
+        # own NotFound reads «غير موجود.» in the API's Arabic.
+        exc = NotFound()
+    response = exception_handler(exc, context)
+    if response is not None and isinstance(exc, Throttled):
+        response.data = {'detail': throttled_text(exc.wait)}
+    return response
 
 
 def server_error(message):

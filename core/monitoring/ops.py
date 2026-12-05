@@ -21,6 +21,9 @@ DEFAULT_SLA_HOURS = {
     'reports': 48,
     'deliveries_pickup': 48,
     'deliveries_transit': 96,
+    # مهلة السماح بعد وعد البائع (ABROAD_LATE_GRACE_DAYS × 24). الوقت هنا
+    # يُقاس من abroad_due_at لا من الدفع: لكل طلب من الخارج مدّته.
+    'abroad_late': 7 * 24,
 }
 
 # (المفتاح، العنوان، النموذج، المرشّح، حقل الوقت، اسم الرابط، استعلام الرابط)
@@ -46,11 +49,20 @@ CHECKS = [
     ('deliveries_transit', 'توصيل عالق في الطريق', 'DeliveryOrder',
      {'status': 'picked_up'}, 'picked_up_at',
      'admin:core_deliveryorder_changelist', '?status__exact=picked_up'),
+    # «ينتظر» = كل طلب من الخارج لم يصل العراق بعد، و«متأخّر» = ما تجاوز
+    # وعد بائعه بمهلة السماح، أي صار مشتريه يستطيع الاسترداد.
+    ('abroad_late', 'طلبات من الخارج تجاوزت موعدها', 'Reservation',
+     {'status': 'completed', 'ships_from_abroad': True, 'abroad_arrived_at__isnull': True},
+     'abroad_due_at',
+     'admin:core_reservation_changelist', '?ships_from_abroad__exact=1&status__exact=completed'),
 ]
 
 
 def sla_hours(key):
     overrides = getattr(settings, 'MONITOR_SLA_HOURS', {}) or {}
+    if key == 'abroad_late' and key not in overrides:
+        # يتبع مهلة السماح نفسها التي يفتح بعدها الاسترداد، لا رقماً ثانياً.
+        return getattr(settings, 'ABROAD_LATE_GRACE_DAYS', 7) * 24
     return overrides.get(key, DEFAULT_SLA_HOURS[key])
 
 
@@ -81,7 +93,8 @@ def overdue_items(now=None):
             'title': title,
             'waiting': waiting,
             'overdue': overdue,
-            'oldest_hours': round((now - oldest).total_seconds() / 3600) if oldest else 0,
+            # max(0, …): موعد طلبٍ من الخارج قد يكون في المستقبل بعد.
+            'oldest_hours': max(0, round((now - oldest).total_seconds() / 3600)) if oldest else 0,
             'sla_hours': hours,
             'link': _link(url_name, query),
         })

@@ -30,7 +30,7 @@ from ..models import (
 )
 
 WALLET = "المحفظة"
-CARD = "بطاقة (القاصة)"
+CARD = "بطاقة ماستركارد"  # same name as AlqasehProvider.label_ar
 FINANCIER = "كي كارد (تقسيط)"
 
 
