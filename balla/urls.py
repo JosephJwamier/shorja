@@ -17,6 +17,7 @@ from drf_yasg.views import get_schema_view
 from drf_yasg import openapi
 from rest_framework import permissions
 from two_factor.urls import urlpatterns as tf_urls
+from core.account_deletion_views import delete_account_page
 from core.legal_views import legal_document_page
 from core import campaign_views, share_views
 from core.admin_site import enrol_on_server
@@ -108,6 +109,8 @@ urlpatterns = [
 
     path('legal/privacy/', legal_document_page, {'doc_type': 'privacy'}, name='legal-privacy'),
     path('legal/terms/', legal_document_page, {'doc_type': 'terms'}, name='legal-terms'),
+    # Google Play: رابط ويب لحذف الحساب لمن لم يعد التطبيق على هاتفه.
+    path('delete-account/', delete_account_page, name='delete-account'),
 
     # API Routes
     path('api/', include('core.urls')),

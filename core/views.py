@@ -133,7 +133,6 @@ from .filters import (
 )
 from .iraq_governorates import IRAQ_GOVERNORATES
 from rest_framework.parsers import MultiPartParser, FormParser, JSONParser
-from .auth_tokens import revoke_refresh_tokens
 import math
 
 User = get_user_model()
@@ -400,85 +399,19 @@ class UserViewSet(viewsets.ModelViewSet):
         balance or an in-flight reservation/dispute still exists, so nothing
         involving real money is orphaned mid-flow.
         """
+        from .services.account_deletion import deletion_blocker, delete_account as soft_delete
+
         user = request.user
-
-        wallet = getattr(user, 'wallet', None)
-        if wallet and wallet.balance > 0:
-            return Response(
-                {'success': False, 'message': 'يوجد رصيد في محفظتك — يرجى سحبه بالكامل أولًا قبل حذف الحساب.'},
-                status=status.HTTP_400_BAD_REQUEST,
-            )
-
-        has_open_reservation = Reservation.objects.filter(
-            Q(buyer=user) | Q(item__owner=user),
-            status__in=['pending', 'completed', 'disputed'],
-        ).exists()
-        if has_open_reservation:
-            return Response(
-                {'success': False, 'message': 'لديك حجوزات قيد التنفيذ — يرجى إتمامها أو إلغاؤها أولًا قبل حذف الحساب.'},
-                status=status.HTTP_400_BAD_REQUEST,
-            )
-
-        if AuctionListing.objects.filter(status='active').filter(
-                Q(item__owner=user) | Q(bids__bidder=user)).exists():
-            return Response(
-                {'success': False, 'message': 'لديك مزاد جارٍ أو مزايدة قائمة — انتظر انتهاء المزاد قبل حذف الحساب.'},
-                status=status.HTTP_400_BAD_REQUEST,
-            )
-
-        if Transaction.objects.filter(user=user, transaction_type='commission', status='pending').exists():
-            return Response(
-                {'success': False, 'message': 'لديك عمولة مندوب لم تُحرَّر بعد — انتظر تسويتها قبل حذف الحساب.'},
-                status=status.HTTP_400_BAD_REQUEST,
-            )
-
-        has_open_dispute = Dispute.objects.filter(
-            Q(reservation__buyer=user) | Q(reservation__item__owner=user),
-            status__in=['open', 'investigating'],
-        ).exists()
-        if has_open_dispute:
-            return Response(
-                {'success': False, 'message': 'لديك نزاع مفتوح — يجب إغلاقه أولًا قبل حذف الحساب.'},
-                status=status.HTTP_400_BAD_REQUEST,
-            )
-
-        from .services.wholesale import holds_others_goods
-        if holds_others_goods(user):
-            return Response(
-                {'success': False, 'message': 'لديك اتفاقية جملة لم تُسوَّ: بضاعة أو ثمن بينك وبين طرف آخر — أنهِها أولًا قبل حذف الحساب.'},
-                status=status.HTTP_400_BAD_REQUEST,
-            )
+        blocker = deletion_blocker(user)
+        if blocker:
+            return Response({'success': False, 'message': blocker},
+                            status=status.HTTP_400_BAD_REQUEST)
 
         # Last, so a refusal above does not use up a WhatsApp code.
         from .identity_proof import require_proof
         require_proof(request)
 
-        with transaction.atomic():
-            # Refresh tokens aren't checked against is_active by default, so a
-            # deactivated user could otherwise still mint fresh access tokens.
-            revoke_refresh_tokens(user)
-
-            anon_suffix = uuid.uuid4().hex[:12]
-            user.is_active = False
-            user.username = f'deleted-user-{anon_suffix}'
-            user.email = ''
-            user.first_name = ''
-            user.last_name = ''
-            user.phone = ''
-            user.fcm_token = None
-            user.firebase_uid = None
-            user.set_unusable_password()
-            user.save()
-            Item.objects.filter(owner=user).exclude(status='sold').update(status='archived')
-            # close_store, not a bare update: a stream on air ends with it.
-            from .services.moderation import close_store
-            for store in UserStore.objects.filter(user=user):
-                close_store(store)
-            # The reels too: an account that asked to be deleted should not keep
-            # playing in the feed. Same path as the owner's delete button.
-            from .services.reels import delete_user_reels
-            delete_user_reels(user)
-
+        soft_delete(user)
         return Response({'success': True, 'message': 'تم حذف الحساب بنجاح.'})
 
 

@@ -984,6 +984,11 @@ EMAIL_HOST_PASSWORD = os.environ.get('EMAIL_HOST_PASSWORD', '')
 # reselltrust.com اسم قديم للمشروع ولا يملكه أحد منّا — رسالة تخرج
 # منه تُعامَل كمنتحِلة وتسقط في البريد المزعج.
 DEFAULT_FROM_EMAIL = os.environ.get('DEFAULT_FROM_EMAIL', 'noreply@shorjeh.com')
+# بريد الدعم الذي يُعرض للمستخدمين (صفحة حذف الحساب /delete-account/).
+# يجب أن يستقبل فعلاً: shorjeh.com يمرّ بريده عبر Cloudflare Email Routing،
+# فيُضاف له مسار هناك. (سياسة الخصوصية كتبت support@shorja.com، ونطاق
+# shorja.com ليس لنا.)
+SUPPORT_EMAIL = os.environ.get('SUPPORT_EMAIL', 'support@shorjeh.com')
 
 # Application Settings
 RESERVATION_EXPIRY_HOURS = int(os.environ.get('RESERVATION_EXPIRY_HOURS', '48'))

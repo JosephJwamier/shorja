@@ -117,48 +117,70 @@ class SendPhoneCodeView(APIView):
                  'message': 'رقم هاتف عراقي غير صالح — يجب أن يبدأ بـ 075 أو 077 أو 078 أو 079'},
                 status=status.HTTP_400_BAD_REQUEST)
 
-        key = _cache_key(canonical)
+        from django.contrib.auth import get_user_model
+        member = get_user_model().objects.filter(phone=canonical, is_active=True).exists()
+        result, error = deliver_code(
+            canonical, member=member,
+            stranger_allowed=lambda: self._stranger_allowed(request))
 
-        # رمز سارٍ بالفعل: لا نرسل ثانية. ضغطة مزدوجة أو إعادة محاولة
-        # سريعة كانت ستكلّف رسالتين مقابل لا شيء — والرمز الأول ما زال
-        # في يد المستخدم.
-        existing = cache.get(key)
-        if existing:
+        if result == 'already_sent':
             return Response({
                 'success': True,
                 'message': 'رمز التحقّق مُرسَل بالفعل — تحقّق من واتساب',
                 'already_sent': True,
             })
-
-        # يبدو للمستخدم كتعطّل عابر لا كسقف: لا شيء يخبر المهاجم أنه وصل
-        # إلى الحدّ فيعرف متى يعود.
-        from django.contrib.auth import get_user_model
-        member = get_user_model().objects.filter(phone=canonical, is_active=True).exists()
-        slot = None
-        if member or self._stranger_allowed(request):
-            slot = _take_daily_slot(member)
-        if slot is None:
+        if result == 'unavailable':
             return _service_unavailable()
-
-        try:
-            message_id = send_otp(canonical)
-        except WevlixNotConfigured:
-            _give_back_daily_slot(slot)
-            logger.error('OTP requested but Wevlix is not configured')
-            return _service_unavailable()
-        except WevlixError as e:
-            _give_back_daily_slot(slot)
-            return Response({'success': False, 'message': str(e)},
+        if result == 'failed':
+            return Response({'success': False, 'message': error},
                             status=status.HTTP_502_BAD_GATEWAY)
-
-        cache.set(key, message_id, settings.OTP_TTL_SECONDS)
-        cache.delete(_failures_key(canonical))  # رمز جديد، عدّاد جديد
-        logger.info('OTP sent to %s (message %s)', canonical[-4:], message_id)
         return Response({
             'success': True,
             'message': 'أُرسل رمز التحقّق عبر واتساب',
             'already_sent': False,
         })
+
+
+def deliver_code(canonical, *, member, stranger_allowed=lambda: False):
+    """يرسل رمزاً إلى رقم صالح عبر واتساب، بالحدود نفسها أينما طُلب.
+
+    يعيد (النتيجة، رسالة الخطأ). النتيجة: 'sent' أو 'already_sent' أو
+    'unavailable' (السقف امتلأ أو الخدمة غير مضبوطة) أو 'failed' (رفضت
+    Wevlix، والرسالة سببها). [member]: الرقم لحساب قائم، فيُحسب من نصيب
+    الأعضاء في السقف. [stranger_allowed] لا يُستدعى إلا لغير الأعضاء.
+
+    تستعمله نقطة الإرسال في الـ API وصفحة حذف الحساب على الويب.
+    """
+    key = _cache_key(canonical)
+
+    # رمز سارٍ بالفعل: لا نرسل ثانية. ضغطة مزدوجة أو إعادة محاولة
+    # سريعة كانت ستكلّف رسالتين مقابل لا شيء — والرمز الأول ما زال
+    # في يد المستخدم.
+    if cache.get(key):
+        return 'already_sent', None
+
+    # يبدو للمستخدم كتعطّل عابر لا كسقف: لا شيء يخبر المهاجم أنه وصل
+    # إلى الحدّ فيعرف متى يعود.
+    slot = None
+    if member or stranger_allowed():
+        slot = _take_daily_slot(member)
+    if slot is None:
+        return 'unavailable', None
+
+    try:
+        message_id = send_otp(canonical)
+    except WevlixNotConfigured:
+        _give_back_daily_slot(slot)
+        logger.error('OTP requested but Wevlix is not configured')
+        return 'unavailable', None
+    except WevlixError as e:
+        _give_back_daily_slot(slot)
+        return 'failed', str(e)
+
+    cache.set(key, message_id, settings.OTP_TTL_SECONDS)
+    cache.delete(_failures_key(canonical))  # رمز جديد، عدّاد جديد
+    logger.info('OTP sent to %s (message %s)', canonical[-4:], message_id)
+    return 'sent', None
 
 
 def _too_many_attempts():
