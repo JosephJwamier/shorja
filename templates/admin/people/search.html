@@ -1,0 +1,43 @@
+{% extends 'admin/base.html' %}
+
+{% comment %}
+البحث الموحّد (core/people/search.py). نتيجة واحدة تُفتح مباشرة في
+views.search_view؛ هذه الصفحة لما هو أكثر من واحدة أو لا شيء.
+{% endcomment %}
+
+{% block title %}ابحث | {{ site_title }}{% endblock %}
+
+{% block extrahead %}{{ block.super }}{% include 'admin/people/_style.html' %}{% endblock %}
+
+{% block branding %}{% include "unfold/helpers/site_branding.html" %}{% endblock %}
+
+{% block content %}
+{% with card="pp-card border border-base-200 dark:border-base-700 bg-white dark:bg-base-800 p-5" sub="text-xs text-font-subtle-light dark:text-font-subtle-dark" %}
+<div class="flex flex-col gap-4" style="max-width:760px">
+  <form method="get" class="flex gap-2">
+    <input class="pp-input" name="q" value="{{ q }}" autofocus
+           placeholder="رقم هاتف، اسم، رقم حجز أو طلب سحب، أو مرجع دفعة PI-">
+    <button class="pp-btn pp-primary" type="submit">ابحث</button>
+  </form>
+  <div class="{{ sub }}">ومن أي صفحة: Ctrl + K، أو مربّع البحث أعلى القائمة الجانبية.</div>
+
+  {% if q %}
+    {% if hits %}
+      <div class="{{ card }}" style="padding:0">
+        <table class="pp-table"><tbody>
+          {% for h in hits %}
+            <tr>
+              <td style="width:32px"><span class="material-symbols-outlined" style="font-size:18px">{{ h.icon }}</span></td>
+              <td><a href="{{ h.link }}" class="font-semibold hover:underline">{{ h.title }}</a>
+                  <div class="{{ sub }}">{{ h.description }}</div></td>
+            </tr>
+          {% endfor %}
+        </tbody></table>
+      </div>
+    {% else %}
+      <div class="{{ card }}">لا شيء يطابق «{{ q }}» مما تستطيع فتحه.</div>
+    {% endif %}
+  {% endif %}
+</div>
+{% endwith %}
+{% endblock %}

@@ -71,6 +71,21 @@ def pending_withdrawals(request):
     return _count('WithdrawalRequest', status='pending')
 
 
+def pending_deposits(request):
+    """Someone paid and the money is not in their wallet yet."""
+    return _count('DepositRequest', status='pending')
+
+
+def pending_corrections(request):
+    """Correction entries above the staff limit, waiting for the owner (core/money)."""
+    return _count('WalletCorrection', status='pending') if request.user.is_superuser else ''
+
+
+def open_differences(request):
+    """Bank checks whose difference nobody has explained yet (core/money)."""
+    return _count('MoneySnapshot', open_difference=True)
+
+
 def enrol_on_server(request):
     """What a staff member without an authenticator sees instead of a QR code.
 

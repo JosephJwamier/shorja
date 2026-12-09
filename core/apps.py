@@ -31,3 +31,13 @@ class CoreConfig(AppConfig):
         auditlog.register(User, exclude_fields=[
             'password', 'verification_code', 'verification_code_sent_at', 'fcm_token',
         ])
+        # The admin's decisions that the readable log («من فعل ماذا»,
+        # core/money/audit.py) tells in sentences: badges, which decide who is
+        # paid at once; the money pages' corrections, transfer lists and bank
+        # checks; and the reports staff decide.
+        from .models import MoneySnapshot, Report, StoreBadge, TransferBatch, WalletCorrection
+        auditlog.register(StoreBadge)
+        auditlog.register(WalletCorrection)
+        auditlog.register(TransferBatch)
+        auditlog.register(MoneySnapshot)
+        auditlog.register(Report)

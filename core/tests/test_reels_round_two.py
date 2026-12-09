@@ -57,10 +57,14 @@ def test_deleting_an_account_leaves_other_stores_reels(mock_delete, django_captu
 
 def test_delete_account_view_calls_the_reel_cleanup():
     """The endpoint is wired to it (the refusals before it are covered in
-    test_account_security)."""
+    test_account_security). Since the web deletion page (2026-12-05) both
+    go through services/account_deletion, which does the cleanup."""
     import inspect
+    from core.services import account_deletion
     from core.views import UserViewSet
-    assert 'delete_user_reels(user)' in inspect.getsource(UserViewSet.delete_account)
+    view = inspect.getsource(UserViewSet.delete_account)
+    assert 'delete_account as soft_delete' in view and 'soft_delete(user)' in view
+    assert 'delete_user_reels(user)' in inspect.getsource(account_deletion.delete_account)
 
 
 # ---- 65: the tagged product follows its stock -------------------------------

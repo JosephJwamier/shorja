@@ -168,6 +168,13 @@ def _transaction_entry(txn, user):
         return _entry(kind="withdrawal", direction="out", amount=txn.amount,
                       title="سحب من المحفظة", from_label=WALLET, to_label="بطاقتك/حسابك", **base)
 
+    if kind in ("correction_in", "correction_out"):
+        # «قيد تصحيح» a staff member wrote with a reason (core/money/corrections.py).
+        credit = kind == "correction_in"
+        return _entry(kind="correction", direction="in" if credit else "out", amount=txn.amount,
+                      title="تصحيح من الإدارة", from_label="الإدارة" if credit else WALLET,
+                      to_label=WALLET if credit else "الإدارة", **base)
+
     return _entry(kind=kind, direction="out", amount=txn.amount, title=kind,
                   from_label=WALLET, to_label="", **base)
 

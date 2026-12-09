@@ -34,7 +34,9 @@ from .models import (
     Campaign, CampaignEvent,
 )
 from .services.disputes import resolve_dispute, DisputeResolutionError
-from .services.withdrawals import approve_withdrawal, reject_withdrawal, WithdrawalReviewError
+from .services.withdrawals import (
+    approve_withdrawal, first_approve, needs_second_person, reject_withdrawal, WithdrawalReviewError,
+)
 from .services.moderation import (
     archive_item, archive_reel, lift_store_suspension, reactivate_user, stop_live_session,
     suspend_store, suspend_user,
@@ -130,8 +132,13 @@ class UserAdmin(DjangoUserAdmin, ExportActionMixin, ModelAdmin):
         ('الملف الشخصي', {'fields': ('gender', 'date_of_birth')}),
     )
     readonly_fields = DjangoUserAdmin.readonly_fields + ('trust_score', 'total_sales', 'total_purchases')
-    list_display = DjangoUserAdmin.list_display + ('is_active', 'identity_verified')
+    list_display = DjangoUserAdmin.list_display + ('is_active', 'identity_verified', 'full_page')
     list_filter = DjangoUserAdmin.list_filter + ('identity_verified', 'phone_verified', 'gender')
+
+    @admin.display(description='الصفحة الكاملة')
+    def full_page(self, obj):
+        """Wallet, orders, disputes, notes and actions on one screen (core/people)."""
+        return format_html('<a href="{}">افتح ←</a>', reverse('admin-person', args=[obj.pk]))
     actions = [
         'verify_identity_action', 'reactivate_users_action', 'suspend_users_action',
         'send_notification_action',
@@ -282,7 +289,12 @@ class StoreBadgeInline(TabularInline):
 @admin.register(UserStore)
 class UserStoreAdmin(ModelAdmin):
     list_display = ('name', 'user', 'is_active', 'suspended_by_admin', 'rating', 'level_badge', 'badges_display',
-                    'phone_number', 'created_at')
+                    'phone_number', 'created_at', 'full_page')
+
+    @admin.display(description='الصفحة الكاملة')
+    def full_page(self, obj):
+        """Badges with their meaning, products, trust and late orders (core/people)."""
+        return format_html('<a href="{}">افتح ←</a>', reverse('admin-store', args=[obj.pk]))
     list_filter = ('is_active', 'suspended_by_admin', 'level', 'badges__kind')
     search_fields = ('name', 'user__username', 'phone_number', 'whatsapp_number')
     raw_id_fields = ('user', 'default_location')
@@ -332,11 +344,18 @@ class UserStoreAdmin(ModelAdmin):
         count = sum(1 for st in queryset if revoke_badge(st, kind, by=request.user, note='سُحبت من لوحة الإدارة'))
         self.message_user(request, 'سُحبت الشارة من %d متجر.' % count, level=messages.SUCCESS)
 
-    @admin.action(description='تحويل إلى «متجر جملة» (يصله ثمن الجملة فوراً)', permissions=['change'])
+    def has_wholesale_permission(self, request):
+        """A wholesale store is paid the moment a deal closes instead of
+        after the warranty, so turning one on (or off) is a money decision,
+        and money decisions belong to whoever approves withdrawals: finance
+        and the superuser. Content staff keep the other badges."""
+        return request.user.has_perm('core.change_withdrawalrequest')
+
+    @admin.action(description='تحويل إلى «متجر جملة» (يصله ثمن الجملة فوراً)', permissions=['wholesale'])
     def grant_wholesale(self, request, queryset):
         self._grant(request, queryset, StoreBadge.KIND_WHOLESALE)
 
-    @admin.action(description='إلغاء «متجر جملة»', permissions=['change'])
+    @admin.action(description='إلغاء «متجر جملة»', permissions=['wholesale'])
     def revoke_wholesale(self, request, queryset):
         self._revoke(request, queryset, StoreBadge.KIND_WHOLESALE)
 
@@ -1516,7 +1535,7 @@ class DepositRequestAdmin(ModelAdmin):
     synchronously — there's no pending state and nothing for an admin to
     approve. status/completed_at stay read-only so a deposit can't be
     hand-marked 'completed' independently of that one write path."""
-    list_display = ('user', 'amount', 'status', 'card_last4', 'created_at', 'completed_at')
+    list_display = ('user', 'amount', 'fee', 'status', 'card_last4', 'created_at', 'completed_at')
     list_filter = ('status',)
     search_fields = ('user__username', 'reference')
     raw_id_fields = ('user',)
@@ -1545,13 +1564,14 @@ class WithdrawalRequestAdmin(ModelAdmin):
     a payout without the wallet's held_balance actually settling.
     admin_notes is safe to edit directly.
     """
-    list_display = ('user', 'amount', 'status_badge', 'card_last4', 'reviewed_by', 'created_at', 'review_link')
+    list_display = ('user', 'amount', 'status_badge', 'risk_badge', 'card_last4', 'reviewed_by', 'created_at', 'review_link')
     list_filter = ('status',)
     search_fields = ('user__username',)
     raw_id_fields = ('user', 'reviewed_by')
-    list_select_related = ('user', 'reviewed_by')
+    list_select_related = ('user', 'reviewed_by', 'batch')
     readonly_fields = ('user', 'amount', 'holder_name', 'card_last4', 'status', 'reviewed_by',
-                       'reviewed_at', 'created_at')
+                       'reviewed_at', 'created_at', 'batch', 'first_approved_by', 'first_approved_at',
+                       'risk_note')
     # Shown on the review page alone, while there is something to pay.
     exclude = ('account_number',)
 
@@ -1566,6 +1586,21 @@ class WithdrawalRequestAdmin(ModelAdmin):
             'font-size:12px;font-weight:600;white-space:nowrap;">{}</span>',
             bg, color, obj.get_status_display(),
         )
+
+    @admin.display(description='تنبيه')
+    def risk_badge(self, obj):
+        """«شحن ثم سحب» on a pending request (core/money/risk.py); «في قائمة» while the bank pays it."""
+        if obj.status != 'pending':
+            return ''
+        if obj.batch_id and obj.batch.status == 'open':
+            return format_html('<span style="font-size:12px;">في قائمة التحويل #{}</span>', obj.batch_id)
+        from .money.risk import flags
+        found = flags(obj)
+        if not found:
+            return ''
+        return format_html(
+            '<span title="{}" style="background:#9C621620;color:#9C6216;padding:2px 10px;border-radius:999px;'
+            'font-size:12px;font-weight:600;white-space:nowrap;">⚠ شحن ثم سحب</span>', ' · '.join(found))
 
     @admin.display(description='')
     def review_link(self, obj):
@@ -1586,6 +1621,8 @@ class WithdrawalRequestAdmin(ModelAdmin):
             raise PermissionDenied
 
         wallet = Wallet.objects.filter(user=withdrawal.user).first()
+        from .money.risk import flags as risk_flags
+        flags = risk_flags(withdrawal) if withdrawal.status == 'pending' else []
 
         if request.method == 'POST' and withdrawal.status == 'pending':
             decision = request.POST.get('decision')
@@ -1593,12 +1630,23 @@ class WithdrawalRequestAdmin(ModelAdmin):
 
             if decision == 'reject' and not admin_notes:
                 messages.error(request, 'سبب الرفض إلزامي.')
+            elif decision == 'approve' and flags and not admin_notes:
+                # «شحن ثم سحب» (core/money/risk.py): it may go, with a reason.
+                messages.error(request, 'على هذا السحب تنبيه «شحن ثم سحب»: اكتب سبب موافقتك في الملاحظات.')
+            elif decision == 'first':
+                try:
+                    first_approve(withdrawal, by=request.user)
+                    messages.success(request, 'سُجّلت موافقتك الأولى. يعتمده ويحوّله زميل غيرك.')
+                except WithdrawalReviewError as e:
+                    messages.error(request, str(e))
+                return redirect('admin:core_withdrawalrequest_review', pk=withdrawal.pk)
             elif decision not in ('approve', 'reject'):
                 messages.error(request, 'إجراء غير معروف.')
             else:
                 try:
                     if decision == 'approve':
-                        approve_withdrawal(withdrawal, reviewed_by=request.user, admin_notes=admin_notes)
+                        approve_withdrawal(withdrawal, reviewed_by=request.user, admin_notes=admin_notes,
+                                           risk_note=admin_notes if flags else '')
                         messages.success(request, f'تم اعتماد طلب السحب #{withdrawal.id} وصرف المبلغ.')
                     else:
                         reject_withdrawal(withdrawal, reviewed_by=request.user, admin_notes=admin_notes)
@@ -1612,9 +1660,55 @@ class WithdrawalRequestAdmin(ModelAdmin):
             title=f'مراجعة طلب السحب #{withdrawal.id}',
             withdrawal=withdrawal,
             wallet=wallet,
+            flags=flags,
+            second_person=withdrawal.status == 'pending' and needs_second_person(withdrawal, request.user),
+            in_open_batch=bool(withdrawal.batch_id and withdrawal.batch.status == 'open'),
             opts=self.model._meta,
         )
         return TemplateResponse(request, 'admin/core/withdrawalrequest/review.html', context)
+
+
+# =============================================================================
+# صفحات المال (core/money): الجداول للقراءة فقط
+# =============================================================================
+# Each is written on its own page, where the reason, the limit and the two
+# people are checked: corrections at admin-money-corrections, bank checks at
+# admin-money-day, transfer lists at admin-money-transfers. Here they are read.
+from .money.models import MoneySnapshot, TransferBatch, WalletCorrection
+
+
+class _MoneyRecordAdmin(ModelAdmin):
+    def has_add_permission(self, request):
+        return False
+
+    def has_change_permission(self, request, obj=None):
+        return False
+
+    def has_delete_permission(self, request, obj=None):
+        return False
+
+
+@admin.register(WalletCorrection)
+class WalletCorrectionAdmin(_MoneyRecordAdmin):
+    list_display = ('id', 'user', 'direction', 'amount', 'source', 'status', 'created_by', 'decided_by', 'created_at')
+    list_filter = ('status', 'direction', 'source')
+    search_fields = ('user__username', 'reason')
+    list_select_related = ('user', 'created_by', 'decided_by')
+
+
+@admin.register(MoneySnapshot)
+class MoneySnapshotAdmin(_MoneyRecordAdmin):
+    list_display = ('day', 'kind', 'expected', 'actual', 'open_difference', 'entered_by', 'taken_at')
+    list_filter = ('kind', 'open_difference')
+    date_hierarchy = 'taken_at'
+    list_select_related = ('entered_by',)
+
+
+@admin.register(TransferBatch)
+class TransferBatchAdmin(_MoneyRecordAdmin):
+    list_display = ('id', 'status', 'created_by', 'paid_by', 'bank_reference', 'created_at', 'paid_at')
+    list_filter = ('status',)
+    list_select_related = ('created_by', 'paid_by')
 
 
 # =============================================================================
@@ -1715,7 +1809,7 @@ class PaymentIntentAdmin(ModelAdmin):
     """Money records are for looking at, not editing: every field that would
     matter is set by the gateway flow, and a hand-edit here would desync the
     row from what the gateway holds."""
-    list_display = ('reference', 'user', 'provider', 'purpose', 'amount', 'currency',
+    list_display = ('reference', 'user', 'provider', 'purpose', 'amount', 'fee', 'currency',
                     'state', 'applied_at', 'reversed_at', 'created_at')
     list_filter = ('provider', 'state', 'purpose', ('reversed_at', admin.EmptyFieldListFilter))
     search_fields = ('reference', 'provider_payment_id', 'user__username')

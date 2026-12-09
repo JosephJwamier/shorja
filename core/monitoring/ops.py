@@ -13,17 +13,25 @@ from django.conf import settings
 from django.urls import NoReverseMatch, reverse
 from django.utils import timezone
 
+# الحدود التي اتُّفق عليها في تقرير تطوير لوحة الإدارة (2026-12-08). هي
+# نفسها ما يرتّب صندوق «ما ينتظرك» (core/inbox) وما ينبّه عليه تيليغرام:
+# رقم واحد لكل طابور، لا رقمان يختلفان.
 DEFAULT_SLA_HOURS = {
     'disputes': 48,
     'withdrawals': 24,
-    'deposits': 24,
-    'installments': 72,
-    'reports': 48,
-    'deliveries_pickup': 48,
-    'deliveries_transit': 96,
+    # إيداعٌ معلّق يعني مالاً دفعه أحدٌ ولم يظهر في محفظته بعد.
+    'deposits': 1,
+    'installments': 48,
+    'reports': 24,
+    'deliveries_pickup': 24,
+    'deliveries_transit': 72,
     # مهلة السماح بعد وعد البائع (ABROAD_LATE_GRACE_DAYS × 24). الوقت هنا
     # يُقاس من abroad_due_at لا من الدفع: لكل طلب من الخارج مدّته.
     'abroad_late': 7 * 24,
+    # المال (core/money): قيد تصحيح فوق حدّ الموظف ينتظر المدير، وفرق
+    # مطابقة مع البنك لم يُفسَّر بعد.
+    'corrections': 24,
+    'reconciliation': 24,
 }
 
 # (المفتاح، العنوان، النموذج، المرشّح، حقل الوقت، اسم الرابط، استعلام الرابط)
@@ -55,6 +63,10 @@ CHECKS = [
      {'status': 'completed', 'ships_from_abroad': True, 'abroad_arrived_at__isnull': True},
      'abroad_due_at',
      'admin:core_reservation_changelist', '?ships_from_abroad__exact=1&status__exact=completed'),
+    ('corrections', 'قيود تصحيح تنتظر المدير', 'WalletCorrection',
+     {'status': 'pending'}, 'created_at', 'admin-money-corrections', ''),
+    ('reconciliation', 'فروق مع البنك بلا تفسير', 'MoneySnapshot',
+     {'open_difference': True}, 'taken_at', 'admin-money-day', ''),
 ]
 
 

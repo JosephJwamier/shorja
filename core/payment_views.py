@@ -40,7 +40,7 @@ MAX_AMOUNT = Decimal("5000000")
 class PaymentIntentSerializer(serializers.ModelSerializer):
     class Meta:
         model = PaymentIntent
-        fields = ["reference", "provider", "purpose", "amount", "currency",
+        fields = ["reference", "provider", "purpose", "amount", "fee", "currency",
                   "state", "checkout_url", "failure_reason", "created_at"]
         read_only_fields = fields
 

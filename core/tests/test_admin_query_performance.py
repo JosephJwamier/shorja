@@ -26,6 +26,10 @@ def _superuser():
 
 
 def _query_count_for(client, url):
+    # The sidebar's queue counters are cached for a short while
+    # (core/inbox/queues.py), so the first page of a test counts them and the
+    # next does not. One view before counting puts every count in that state.
+    client.get(url)
     with CaptureQueriesContext(connection) as ctx:
         response = client.get(url)
         assert response.status_code == 200

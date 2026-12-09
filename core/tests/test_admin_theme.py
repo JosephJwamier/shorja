@@ -29,7 +29,11 @@ def test_admin_index_renders_unfold_theme_and_arabic_rtl():
 
     html = response.content.decode()
     assert 'dir="rtl"' in html
-    assert 'لوحة تحكم بلة' in html
+    assert 'لوحة إدارة الشورجة' in html
+    # «بلة» alone also matches inside words such as «قابلة», so the old
+    # titles are checked whole.
+    assert 'لوحة تحكم بلة' not in html and 'بلة · الإدارة' not in html
+    assert 'ReSell Trust' not in html
     assert 'material-symbols-outlined' in html
 
 
@@ -40,23 +44,23 @@ def test_admin_sidebar_lists_configured_groups_and_working_links():
     response = client.get(f'/{settings.ADMIN_URL_PATH}')
     html = response.content.decode()
 
+    # The sections of core/admin_nav.py, by the work they hold.
     for group_title in (
-        'المستخدمون والمتاجر', 'المنتجات والتصنيفات', 'البيع والمزادات',
-        'الحجوزات والمعاملات', 'الثقة والمراسلات', 'التسويق والعروض',
-        'البث المباشر', 'التوصيل', 'المال والمحافظ', 'الأمان والوصول',
+        'ما ينتظرك', 'الطلبات', 'المال', 'الناس', 'المحتوى',
+        'التقارير', 'الإعدادات', 'متقدّم',
     ):
         assert group_title in html, f'sidebar group "{group_title}" missing from rendered page'
 
     for path in (
-        'core/user/', 'core/userstore/', 'core/storefollow/', 'core/location/', 'core/representative/',
-        'core/category/', 'core/item/', 'core/itemlocationhistory/',
-        'core/fixedpricelisting/', 'core/auctionlisting/', 'core/itemtransfer/', 'core/storagefeepayment/',
-        'core/reservation/', 'core/transaction/',
-        'core/rating/', 'core/productreview/', 'core/storereview/', 'core/chat/', 'core/message/',
+        'core/reservation/', 'core/deliveryorder/', 'core/deliverybatch/', 'core/dispute/', 'core/chat/',
+        'core/wallet/', 'core/withdrawalrequest/', 'core/depositrequest/', 'core/paymentintent/',
+        'core/transaction/', 'core/installmentplan/', 'core/itemtransfer/', 'core/cashsettlement/',
+        'core/user/', 'core/userstore/', 'core/storebadge/', 'core/representative/', 'core/report/',
+        'core/userblock/', 'core/rating/', 'core/productreview/', 'core/storereview/',
+        'core/item/', 'core/category/', 'core/fixedpricelisting/', 'core/auctionlisting/',
+        'core/livesession/', 'core/livesessionban/', 'core/reel/', 'core/campaign/',
         'core/storecoupon/', 'core/couponcollection/',
-        'core/livesession/', 'core/livesessionlike/', 'core/livesessioncomment/',
-        'core/deliverycompany/', 'core/deliveryorder/',
-        'core/wallet/', 'core/depositrequest/', 'core/withdrawalrequest/', 'core/notification/',
+        'core/legaldocument/', 'core/deliverycompany/', 'core/deliveryrate/',
         'auth/group/', 'axes/accessattempt/', 'otp_totp/totpdevice/', 'auditlog/logentry/',
     ):
         assert path in html, f'sidebar link for {path} missing from rendered page'
@@ -121,8 +125,12 @@ def test_23_new_models_plus_original_10_are_all_registered():
     # BidInline on their parent's admin) rather than standalone-registered.
     # dailycounter/userdailyactivity: raw monitoring rows, read only through
     # the aggregated monitoring page (core/monitoring/views.py).
+    # inboxclaim: the two-hour «خذها» locks, read and written only by the
+    # inbox (core/inbox). staffnote: staff notes, read and written only on
+    # the person page (core/people), where they sit beside the person.
     deliberately_unregistered = {'dispute', 'itemimage', 'livesessionitem', 'bid',
-                                 'dailycounter', 'userdailyactivity'}
+                                 'dailycounter', 'userdailyactivity',
+                                 'inboxclaim', 'staffnote'}
     all_core_models = {m._meta.model_name for m in apps.get_app_config('core').get_models()}
     unregistered = all_core_models - registered - deliberately_unregistered
     assert unregistered == set(), f'models still missing from the admin: {unregistered}'
@@ -140,7 +148,7 @@ def test_every_registered_model_changelist_page_loads():
 
     core_models = {m._meta.model_name: m for m in apps.get_app_config('core').get_models()}
     skip = {'dispute', 'itemimage', 'livesessionitem', 'bid',
-            'dailycounter', 'userdailyactivity'}
+            'dailycounter', 'userdailyactivity', 'inboxclaim', 'staffnote'}
 
     failures = []
     for model_name, model in core_models.items():

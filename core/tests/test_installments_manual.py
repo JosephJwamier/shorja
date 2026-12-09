@@ -454,7 +454,8 @@ def test_the_sidebar_shows_the_requests_and_counts_them(staff):
 
     assert reverse('admin:core_installmentplan_changelist') in content
     assert reverse('admin:core_installmentreversal_changelist') in content
-    assert 'طلبات وخطط التقسيط' in content
+    assert 'خطط التقسيط' in content
+    assert 'طلبات تقسيط تنتظر المراجعة' in content
     # الشارة: طلب واحد بانتظار المكالمة.
     from core.admin_site import pending_installment_requests
     assert pending_installment_requests(None) == '1'

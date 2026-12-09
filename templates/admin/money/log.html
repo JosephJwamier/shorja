@@ -1,0 +1,50 @@
+{% extends 'admin/base.html' %}
+
+{% comment %}«من فعل ماذا» (core/money/audit.py): سجل التدقيق جملاً عربية.{% endcomment %}
+
+{% block title %}من فعل ماذا | {{ site_title }}{% endblock %}
+{% block extrahead %}{{ block.super }}{% include 'admin/people/_style.html' %}{% endblock %}
+{% block branding %}{% include "unfold/helpers/site_branding.html" %}{% endblock %}
+
+{% block content %}
+{% with card="pp-card border border-base-200 dark:border-base-700 bg-white dark:bg-base-800 p-5" sub="text-xs text-font-subtle-light dark:text-font-subtle-dark" %}
+<div class="flex flex-col gap-6">
+  <div class="{{ card }}">
+    <h1 class="text-lg font-semibold">من فعل ماذا</h1>
+    <p class="{{ sub }} mt-1 mb-4">كل ما فعله موظفو اللوحة، جملاً كاملة بالاسم والوقت والسبب.{% if person %} عن حساب <a class="text-primary-600" href="{% url 'admin-person' person.pk %}">{{ person.get_full_name|default:person.username }}</a> فقط.{% endif %}</p>
+    <form method="get" class="flex gap-2 flex-wrap items-end">
+      <label class="text-sm">الموظف
+        <select class="pp-input" name="actor"><option value="">الكل</option>
+          {% for s in staff %}<option value="{{ s.pk }}" {% if actor and actor.pk == s.pk %}selected{% endif %}>{{ s.get_full_name|default:s.username }}</option>{% endfor %}
+        </select></label>
+      <label class="text-sm">النوع
+        <select class="pp-input" name="kind"><option value="">الكل</option>
+          {% for value, title in kinds %}<option value="{{ value }}" {% if kind == value %}selected{% endif %}>{{ title }}</option>{% endfor %}
+        </select></label>
+      {% if person %}<input type="hidden" name="person" value="{{ person.pk }}">{% endif %}
+      <button class="pp-btn pp-primary">اعرض</button>
+      {% if actor or person or kind %}<a class="pp-btn pp-plain" href="?">كل السجل</a>{% endif %}
+    </form>
+  </div>
+  <div class="{{ card }}">
+    {% if rows %}
+    <table class="pp-table">
+      <tr><th>متى</th><th>ما جرى</th><th>السبب</th></tr>
+      {% for r in rows %}
+      <tr>
+        <td style="white-space:nowrap">{{ r.when|date:"Y-m-d H:i" }}</td>
+        <td>{% if r.link %}<a class="text-primary-600" href="{{ r.link }}">{{ r.text }}</a>{% else %}{{ r.text }}{% endif %}</td>
+        <td>{{ r.reason|default:"" }}</td>
+      </tr>
+      {% endfor %}
+    </table>
+    <div class="flex gap-2 mt-4 text-sm items-center">
+      {% if page.has_previous %}<a class="pp-btn pp-plain" href="?{{ query }}&page={{ page.previous_page_number }}">→ الأحدث</a>{% endif %}
+      <span class="{{ sub }}">صفحة {{ page.number }} من {{ page.paginator.num_pages }}</span>
+      {% if page.has_next %}<a class="pp-btn pp-plain" href="?{{ query }}&page={{ page.next_page_number }}">الأقدم ←</a>{% endif %}
+    </div>
+    {% else %}<p class="{{ sub }}">لا شيء في السجل بهذه المرشّحات.</p>{% endif %}
+  </div>
+</div>
+{% endwith %}
+{% endblock %}

@@ -22,6 +22,9 @@ from core.legal_views import legal_document_page
 from core import campaign_views, share_views
 from core.admin_site import enrol_on_server
 from core.monitoring.views import monitoring_view
+from core.inbox import views as inbox_views
+from core.people import views as people_views
+from core.money import views as money_views
 from core.auth_tokens import PolicyTokenObtainPairSerializer
 from core.throttling import LoginUsernameAddressThrottle, LoginUsernameThrottle
 from rest_framework.throttling import ScopedRateThrottle
@@ -80,6 +83,34 @@ urlpatterns = [
     # "monitoring" as an app label and 404 it.
     path(settings.ADMIN_URL_PATH + 'monitoring/',
          admin.site.admin_view(monitoring_view), name='admin-monitoring'),
+    # «ما ينتظرك» (core/inbox): زرّ «خذها»، والرسوم التي كانت في الصفحة الرئيسية.
+    path(settings.ADMIN_URL_PATH + 'inbox/claim/',
+         admin.site.admin_view(inbox_views.claim_view), name='admin-inbox-claim'),
+    path(settings.ADMIN_URL_PATH + 'reports/',
+         admin.site.admin_view(inbox_views.reports_view), name='admin-reports'),
+    # صفحة الشخص وصفحة المتجر والبحث الموحّد (core/people).
+    path(settings.ADMIN_URL_PATH + 'find/',
+         admin.site.admin_view(people_views.search_view), name='admin-search'),
+    path(settings.ADMIN_URL_PATH + 'people/<int:pk>/',
+         admin.site.admin_view(people_views.person_view), name='admin-person'),
+    path(settings.ADMIN_URL_PATH + 'people/<int:pk>/act/',
+         admin.site.admin_view(people_views.person_act), name='admin-person-act'),
+    path(settings.ADMIN_URL_PATH + 'stores/<int:pk>/',
+         admin.site.admin_view(people_views.store_view), name='admin-store'),
+    path(settings.ADMIN_URL_PATH + 'stores/<int:pk>/badge/',
+         admin.site.admin_view(people_views.store_badge), name='admin-store-badge'),
+    # المال (core/money): التسوية اليومية، قائمة تحويل اليوم، قيود التصحيح،
+    # التقرير الشهري، و«من فعل ماذا».
+    path(settings.ADMIN_URL_PATH + 'money/day/',
+         admin.site.admin_view(money_views.day_view), name='admin-money-day'),
+    path(settings.ADMIN_URL_PATH + 'money/transfers/',
+         admin.site.admin_view(money_views.transfers_view), name='admin-money-transfers'),
+    path(settings.ADMIN_URL_PATH + 'money/corrections/',
+         admin.site.admin_view(money_views.corrections_view), name='admin-money-corrections'),
+    path(settings.ADMIN_URL_PATH + 'money/month/',
+         admin.site.admin_view(money_views.month_view), name='admin-money-month'),
+    path(settings.ADMIN_URL_PATH + 'log/',
+         admin.site.admin_view(money_views.log_view), name='admin-money-log'),
     path(settings.ADMIN_URL_PATH, admin.site.urls),
 
     # Authentication - JWT

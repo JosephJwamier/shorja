@@ -1,0 +1,237 @@
+{% extends 'admin/base.html' %}
+{% load humanize admin_money %}
+
+{% comment %}
+صفحة الشخص (core/people، 2026-12-09): كل ما يخصّ حساباً في شاشة واحدة.
+الأقسام التي لا يحقّ للناظر فتح جداولها تصل None ولا تُرسم (profile.py).
+{% endcomment %}
+
+{% block title %}{{ person.username }} | {{ site_title }}{% endblock %}
+
+{% block extrahead %}{{ block.super }}{% include 'admin/people/_style.html' %}{% endblock %}
+
+{% block branding %}{% include "unfold/helpers/site_branding.html" %}{% endblock %}
+
+{% block content %}
+{% with card="pp-card border border-base-200 dark:border-base-700 bg-white dark:bg-base-800 p-5" sub="text-xs text-font-subtle-light dark:text-font-subtle-dark" %}
+<div class="flex flex-col gap-6">
+
+  {# ----------------------------------------------------------- header #}
+  <div class="{{ card }} flex flex-col gap-3">
+    <div class="flex items-start justify-between gap-4 flex-wrap">
+      <div>
+        <h1 class="text-lg font-semibold">
+          {{ person.get_full_name|default:person.username }}
+          <span class="{{ sub }}" dir="ltr">@{{ person.username }}</span>
+        </h1>
+        <div class="flex flex-wrap gap-2 mt-2">
+          {% if person.is_active %}<span class="pp-chip pp-chip-green">نشط</span>{% else %}<span class="pp-chip pp-chip-red">موقوف</span>{% endif %}
+          {% if person.is_superuser %}<span class="pp-chip">مدير</span>{% elif person.is_staff %}<span class="pp-chip">موظف</span>{% endif %}
+          {% if person.identity_verified %}<span class="pp-chip pp-chip-green">هوية موثّقة</span>{% endif %}
+          {% if store %}<a href="{% url 'admin-store' store.pk %}" class="pp-chip">متجر: {{ store.name }}</a>{% endif %}
+        </div>
+      </div>
+      <div class="flex gap-2 flex-wrap">
+        <a href="{% url 'admin:core_user_change' person.pk %}" class="pp-btn pp-plain">صفحة الحساب في الجدول</a>
+        {% for l in links %}<a href="{{ l.link }}" class="pp-btn pp-plain">{{ l.title }}</a>{% endfor %}
+        {% if correction_link %}<a href="{{ correction_link }}" class="pp-btn pp-plain">قيد تصحيح على محفظته</a>{% endif %}
+      </div>
+    </div>
+    <div class="grid grid-cols-2 lg:grid-cols-4 gap-3 text-sm">
+      <div><div class="{{ sub }}">الهاتف</div>
+        <span dir="ltr">{{ person.phone|default:"—" }}</span>
+        {% if person.phone %}{% if person.phone_verified %}<span class="pp-green"> ✓ موثّق</span>{% else %}<span class="pp-red"> غير موثّق</span>{% endif %}{% endif %}
+      </div>
+      <div><div class="{{ sub }}">انضمّ</div>{{ person.created_at|date:"Y-m-d" }}</div>
+      <div><div class="{{ sub }}">آخر ظهور</div>{% if person.last_seen_at %}{{ person.last_seen_at|naturaltime }}{% else %}—{% endif %}</div>
+      <div><div class="{{ sub }}">مبيعات / مشتريات</div><span class="pp-num">{{ person.total_sales }} / {{ person.total_purchases }}</span></div>
+    </div>
+  </div>
+
+  {# ---------------------------------------------------------- actions #}
+  {% if can_act %}
+  <div class="{{ card }}">
+    <h2 class="text-sm font-semibold mb-3">إجراءات على الحساب</h2>
+    <div class="grid grid-cols-1 lg:grid-cols-2 gap-4">
+      <details class="pp-act">
+        <summary class="pp-btn pp-plain inline-block">إرسال إشعار</summary>
+        <form method="post" action="{% url 'admin-person-act' person.pk %}" class="flex flex-col gap-2 mt-3">
+          {% csrf_token %}<input type="hidden" name="do" value="notify">
+          <input class="pp-input" name="title" placeholder="العنوان" maxlength="80" required>
+          <textarea class="pp-input" name="body" rows="2" placeholder="النص" maxlength="400" required></textarea>
+          <div><button class="pp-btn pp-primary" type="submit">أرسل</button></div>
+        </form>
+      </details>
+      {% if person.is_active %}
+        <details class="pp-act">
+          <summary class="pp-btn pp-plain inline-block">إيقاف الحساب</summary>
+          <form method="post" action="{% url 'admin-person-act' person.pk %}" class="flex flex-col gap-2 mt-3">
+            {% csrf_token %}<input type="hidden" name="do" value="suspend">
+            <textarea class="pp-input" name="reason" rows="2" placeholder="السبب (إلزامي، يُكتب في سجلّ الحساب)" required></textarea>
+            <div class="{{ sub }}">يُمنع من الدخول فوراً، ويتوقف بثّه إن كان على الهواء.</div>
+            <div><button class="pp-btn pp-danger" type="submit">أوقِفه</button></div>
+          </form>
+        </details>
+      {% else %}
+        <form method="post" action="{% url 'admin-person-act' person.pk %}">
+          {% csrf_token %}<input type="hidden" name="do" value="reactivate">
+          <button class="pp-btn pp-primary" type="submit">إعادة تفعيل الحساب</button>
+        </form>
+      {% endif %}
+    </div>
+  </div>
+  {% endif %}
+
+  {# ------------------------------------------------------- where's my money #}
+  <div class="{{ card }}">
+    <h2 class="text-sm font-semibold mb-3">أين مالي؟</h2>
+    <div class="grid grid-cols-1 lg:grid-cols-3 gap-6">
+      <dl class="pp-money">
+        <dt>الرصيد في المحفظة</dt><dd class="pp-num">{{ money.balance|iqd }} د.ع</dd>
+        {% if money.held %}
+          <dt>منه محجوز في طلبات سحب</dt>
+          <dd class="pp-num">{{ money.held|iqd }} د.ع <span class="{{ sub }}">({{ money.held_count }} طلب)</span></dd>
+        {% endif %}
+        <dt>متاح للشراء</dt><dd class="pp-num">{{ money.available|iqd }} د.ع</dd>
+      </dl>
+      <dl class="pp-money">
+        <dt>يُسحب الآن</dt><dd class="pp-num pp-green">{{ money.withdrawable|iqd }} د.ع</dd>
+        {% if money.locked %}
+          <dt>لا يُسحب بعد</dt>
+          <dd class="pp-num">{{ money.locked|iqd }} د.ع</dd>
+          <div class="{{ sub }}" style="margin-top:-6px">{{ money.locked_why }}</div>
+        {% endif %}
+        {% if money.refusal %}<div class="pp-red text-sm mt-2">السحب مغلق: {{ money.refusal }}</div>{% endif %}
+      </dl>
+      <dl class="pp-money">
+        <dt>دفعه في طلبات لم تكتمل (قد يعود إليه)</dt><dd class="pp-num">{{ money.paid_waiting|iqd }} د.ع</dd>
+        <dt>أرباح تنتظر تسليم الطلب أو انتهاء الضمان</dt><dd class="pp-num">{{ money.earnings_waiting|iqd }} د.ع</dd>
+        {% if money.commissions_waiting %}
+          <dt>عمولات مندوب تنتظر</dt><dd class="pp-num">{{ money.commissions_waiting|iqd }} د.ع</dd>
+        {% endif %}
+      </dl>
+    </div>
+  </div>
+
+  {# ----------------------------------------------------------- orders #}
+  {% if orders_bought is not None %}
+  <div class="grid grid-cols-1 lg:grid-cols-2 gap-4">
+    <div class="{{ card }}">
+      <h2 class="text-sm font-semibold mb-3">اشترى</h2>
+      {% include 'admin/people/_orders.html' with rows=orders_bought other_label="البائع" %}
+    </div>
+    <div class="{{ card }}">
+      <h2 class="text-sm font-semibold mb-3">باع</h2>
+      {% include 'admin/people/_orders.html' with rows=orders_sold other_label="المشتري" %}
+    </div>
+  </div>
+  {% endif %}
+
+  {# ------------------------------------------------- disputes and reports #}
+  {% if disputes is not None or reports_filed is not None %}
+  <div class="grid grid-cols-1 lg:grid-cols-2 gap-4">
+    {% if disputes is not None %}
+    <div class="{{ card }}">
+      <h2 class="text-sm font-semibold mb-3">النزاعات</h2>
+      {% if disputes %}
+        <table class="pp-table"><tbody>
+          {% for d in disputes %}
+            <tr><td><a href="{{ d.link }}" class="hover:underline">#{{ d.pk }} {{ d.title }}</a></td>
+                <td>{{ d.role }}</td><td>{{ d.status }}</td><td class="{{ sub }}">{{ d.when|date:"Y-m-d" }}</td></tr>
+          {% endfor %}
+        </tbody></table>
+      {% else %}<div class="{{ sub }}">لا نزاعات.</div>{% endif %}
+    </div>
+    {% endif %}
+    {% if reports_filed is not None %}
+    <div class="{{ card }}">
+      <h2 class="text-sm font-semibold mb-3">البلاغات</h2>
+      <table class="pp-table"><tbody>
+        {% for r in reports_against %}
+          <tr><td><a href="{{ r.link }}" class="hover:underline">#{{ r.pk }}</a> <span class="pp-red">عليه</span></td>
+              <td>{{ r.reason }}</td><td>{{ r.status }}</td><td class="{{ sub }}">{{ r.when|date:"Y-m-d" }}</td></tr>
+        {% endfor %}
+        {% for r in reports_filed %}
+          <tr><td><a href="{{ r.link }}" class="hover:underline">#{{ r.pk }}</a> رفعه</td>
+              <td>{{ r.reason }}</td><td>{{ r.status }}</td><td class="{{ sub }}">{{ r.when|date:"Y-m-d" }}</td></tr>
+        {% endfor %}
+      </tbody></table>
+      {% if not reports_against and not reports_filed %}<div class="{{ sub }}">لا بلاغات.</div>{% endif %}
+    </div>
+    {% endif %}
+  </div>
+  {% endif %}
+
+  {# ------------------------------------------------------ money in and out #}
+  {% if topups is not None or withdrawals is not None %}
+  <div class="grid grid-cols-1 lg:grid-cols-2 gap-4">
+    {% if topups is not None %}
+    <div class="{{ card }}">
+      <h2 class="text-sm font-semibold mb-3">شحن بالبطاقة</h2>
+      {% if topups %}
+        <table class="pp-table">
+          <thead><tr><th>المرجع</th><th>المبلغ</th><th>رسوم البوابة</th><th>الحالة</th><th></th></tr></thead>
+          <tbody>
+          {% for p in topups %}
+            <tr><td dir="ltr"><a href="{{ p.link }}" class="hover:underline">{{ p.reference|truncatechars:14 }}</a></td>
+                <td class="pp-num">{{ p.amount|iqd }}</td><td class="pp-num">{{ p.fee|iqd }}</td>
+                <td>{{ p.state }}</td><td class="{{ sub }}">{{ p.when|date:"Y-m-d" }}</td></tr>
+          {% endfor %}
+          </tbody>
+        </table>
+      {% else %}<div class="{{ sub }}">لم يشحن بالبطاقة.</div>{% endif %}
+    </div>
+    {% endif %}
+    {% if withdrawals is not None %}
+    <div class="{{ card }}">
+      <h2 class="text-sm font-semibold mb-3">السحوبات</h2>
+      {% if withdrawals %}
+        <table class="pp-table"><tbody>
+          {% for w in withdrawals %}
+            <tr><td><a href="{{ w.link }}" class="hover:underline">#{{ w.pk }}</a></td>
+                <td class="pp-num">{{ w.amount|iqd }} د.ع</td>
+                <td class="{% if w.pending %}pp-red{% endif %}">{{ w.status }}</td><td class="{{ sub }}">{{ w.when|date:"Y-m-d" }}</td></tr>
+          {% endfor %}
+        </tbody></table>
+      {% else %}<div class="{{ sub }}">لم يطلب سحباً.</div>{% endif %}
+    </div>
+    {% endif %}
+  </div>
+  {% endif %}
+
+  {# ------------------------------------------------------- history and notes #}
+  <div class="grid grid-cols-1 lg:grid-cols-2 gap-4">
+    <div class="{{ card }}">
+      <h2 class="text-sm font-semibold mb-3">ملاحظات الفريق</h2>
+      <form method="post" action="{% url 'admin-person-act' person.pk %}" class="flex flex-col gap-2 mb-4">
+        {% csrf_token %}<input type="hidden" name="do" value="note">
+        <textarea class="pp-input" name="text" rows="2" maxlength="1000" placeholder="ملاحظة داخلية لا يراها الزبون (مثلاً: اتصل مرتين يسأل عن طلب 112)" required></textarea>
+        <div><button class="pp-btn pp-primary" type="submit">احفظ الملاحظة</button></div>
+      </form>
+      {% for n in notes %}
+        <div class="text-sm py-2" style="border-top:1px solid rgba(127,127,127,.15)">
+          <div class="{{ sub }}">{{ n.author|default:"—" }} · {{ n.created_at|date:"Y-m-d H:i" }}</div>
+          <div style="white-space:pre-line">{{ n.text }}</div>
+        </div>
+      {% empty %}<div class="{{ sub }}">لا ملاحظات بعد.</div>{% endfor %}
+    </div>
+    <div class="{{ card }}">
+      <h2 class="text-sm font-semibold mb-3">سجلّ الإجراءات على الحساب</h2>
+      {% for line in history %}<div class="text-sm py-1" style="border-top:1px solid rgba(127,127,127,.15)">{{ line }}</div>{% endfor %}
+      {% if audit %}
+        <table class="pp-table mt-2"><tbody>
+          {% for a in audit %}
+            <tr><td class="{{ sub }}" style="white-space:nowrap">{{ a.when|date:"Y-m-d H:i" }}</td>
+                <td>{% if a.link %}<a class="text-primary-600" href="{{ a.link }}">{{ a.text }}</a>{% else %}{{ a.text }}{% endif %}
+                  {% if a.reason %}<div class="{{ sub }}">السبب: {{ a.reason }}</div>{% endif %}</td></tr>
+          {% endfor %}
+        </tbody></table>
+        {% if audit_link %}<a class="text-primary-600 text-sm" href="{{ audit_link }}">كل ما فُعل في هذا الحساب ←</a>{% endif %}
+      {% endif %}
+      {% if not history and not audit %}<div class="{{ sub }}">لم يُتّخذ إجراء على هذا الحساب.</div>{% endif %}
+    </div>
+  </div>
+
+</div>
+{% endwith %}
+{% endblock %}

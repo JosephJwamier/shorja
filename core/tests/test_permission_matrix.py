@@ -47,7 +47,10 @@ def make_dispute():
 
 
 def make_withdrawal():
-    user = User.objects.create_user(username=f'pm_wd_{id(object())}', password='x')
+    # Months old: a brand-new account raises the «شحن ثم سحب» warning, which
+    # asks for a reason; these tests are about who may decide, not about it.
+    user = User.objects.create_user(username=f'pm_wd_{id(object())}', password='x',
+                                    date_joined=timezone.now() - timedelta(days=90))
     wallet = get_or_create_wallet(user)
     wallet.credit(Decimal('50'))
     wallet.hold(Decimal('50'))

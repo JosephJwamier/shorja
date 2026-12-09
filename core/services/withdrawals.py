@@ -45,8 +45,10 @@ def earnings_still_disputable(user):
         ).order_by('-delivered_at').values('delivered_at')[:1]),
         'handed_over_at', 'buyer_approved_at', 'payment_released_at', 'completed_at'))
     still_open = Q(status='disputed')
+    # A buyer who pressed «تم التأكد من المنتج» gave up the rest of the
+    # warranty, and can no longer dispute (Reservation.dispute_deadline).
     for days in set(sales.order_by().values_list('warranty_days', flat=True).distinct()):
-        still_open |= Q(warranty_days=days, since__gte=now - timedelta(
+        still_open |= Q(buyer_approved=False, warranty_days=days, since__gte=now - timedelta(
             days=days + settings.DISPUTE_GRACE_DAYS))
     return Transaction.objects.filter(
         user=user, reservation__in=sales.filter(still_open).values('pk'), status='completed',
@@ -66,8 +68,12 @@ def wholesale_still_settling(user):
 def unspent_topups(user):
     """Card money that came in and was not spent. The wallet is for buying;
     paying a card's money out to another account is how stolen cards are
-    emptied. Spending uses it first, and what is refunded becomes it again."""
-    if user.topups_withdrawable:
+    emptied. Spending uses it first, and what is refunded becomes it again.
+
+    Off by default since 2026-12-08: the owner decided card money may be
+    withdrawn (CARD_TOPUPS_WITHDRAWABLE). Set it to 0 to lock it again; the
+    per-user flag then lets support free one account."""
+    if settings.CARD_TOPUPS_WITHDRAWABLE or user.topups_withdrawable:
         return Decimal('0.00')
     pot = spent = Decimal('0.00')
     mine = Transaction.objects.filter(user=user, status='completed')
@@ -131,12 +137,62 @@ class WithdrawalReviewError(Exception):
     earlier action, so reviewing it again would double-settle the hold."""
 
 
-def _lock_pending(withdrawal):
+class WithdrawalInBatch(WithdrawalReviewError):
+    """It is in an open «قائمة تحويل» (core/money/transfers.py): the bank is
+    paying it. Cancelled by its owner or rejected alone now, the hold would go
+    back to the wallet while the bank sends the same money: paid twice."""
+
+    def __init__(self, batch_id):
+        self.batch_id = batch_id
+        super().__init__('الطلب في قائمة التحويل #%d — أخرجه منها أولاً' % batch_id)
+
+    for_owner = 'طلبك في قائمة تحويل البنك الآن ولا يمكن إلغاؤه'
+
+
+def _lock_pending(withdrawal, *, batch=None):
     """The status that counts is the row's under the lock, not the one the
-    caller read earlier: two reviews of one request each saw 'pending'."""
+    caller read earlier: two reviews of one request each saw 'pending'.
+    Only the list it sits in may decide a request that is in an open list."""
     current = WithdrawalRequest.objects.select_for_update().get(pk=withdrawal.pk)
     if current.status != 'pending':
         raise WithdrawalReviewError(f'Already {current.status}')
+    if (current.batch_id and current.batch_id != getattr(batch, 'pk', None)
+            and current.batch.status == 'open'):
+        raise WithdrawalInBatch(current.batch_id)
+    return current
+
+
+# ---------------------------------------------------------------- two people
+
+def approvers():
+    """Who may decide a withdrawal: the owner of the platform and the finance team."""
+    return User.objects.filter(is_active=True, is_staff=True).filter(
+        Q(is_superuser=True) | Q(groups__permissions__codename='change_withdrawalrequest')
+        | Q(user_permissions__codename='change_withdrawalrequest')).distinct()
+
+
+def two_person_needed(withdrawal):
+    """A large withdrawal needs two different people, once there are two who
+    may approve. With one, the rule would stop all work, so it sleeps."""
+    above = Decimal(str(getattr(settings, 'WITHDRAWAL_TWO_PERSON_ABOVE', 2_000_000)))
+    return withdrawal.amount > above and approvers().count() >= 2
+
+
+def needs_second_person(withdrawal, user):
+    """True when `user` may not be the one who pays this out."""
+    return two_person_needed(withdrawal) and (
+        withdrawal.first_approved_by_id is None or withdrawal.first_approved_by_id == user.pk)
+
+
+def first_approve(withdrawal, *, by):
+    """«موافقة أولى»: the first of the two names a large withdrawal needs."""
+    with transaction.atomic():
+        current = _lock_pending(withdrawal)
+        if current.first_approved_by_id is None:
+            current.first_approved_by = by
+            current.first_approved_at = timezone.now()
+            current.save(update_fields=['first_approved_by', 'first_approved_at'])
+    return current
 
 
 def _tell_owner(withdrawal, title, body):
@@ -149,8 +205,7 @@ def _tell_owner(withdrawal, title, body):
 def tell_reviewers(withdrawal):
     """Whoever may decide on it: the owner of the platform and the finance team."""
     from ..notifications import notify_push
-    reviewers = User.objects.filter(is_active=True, is_staff=True).filter(
-        Q(is_superuser=True) | Q(groups__permissions__codename='change_withdrawalrequest')).distinct()
+    reviewers = approvers()
     text = 'طلب سحب %s د.ع من %s.' % ('{:,.0f}'.format(withdrawal.amount), withdrawal.user.username)
 
     def send():
@@ -172,11 +227,21 @@ def cancel_withdrawal(withdrawal):
     return withdrawal
 
 
-def approve_withdrawal(withdrawal, *, reviewed_by, admin_notes=''):
+def approve_withdrawal(withdrawal, *, reviewed_by, admin_notes='', risk_note='', batch=None):
     """Settle the held funds (removes from both held_balance and balance)
-    and record the payout. Raises WithdrawalReviewError if not pending."""
+    and record the payout. Raises WithdrawalReviewError if not pending.
+    `batch` is the transfer list paying it, the only one that may decide it
+    while that list is open; `risk_note` why it was approved despite the
+    «شحن ثم سحب» warning."""
     with transaction.atomic():
-        _lock_pending(withdrawal)
+        current = _lock_pending(withdrawal, batch=batch)
+        if reviewed_by is not None and needs_second_person(current, reviewed_by):
+            raise WithdrawalReviewError(
+                'سحب فوق %s د.ع يحتاج شخصين: سجّل موافقتك الأولى، ويعتمده زميل غيرك'
+                % '{:,.0f}'.format(Decimal(str(getattr(settings, 'WITHDRAWAL_TWO_PERSON_ABOVE', 2_000_000)))))
+        if risk_note:
+            withdrawal.risk_note = risk_note
+            withdrawal.save(update_fields=['risk_note'])
         if not User.objects.filter(pk=withdrawal.user_id, is_active=True).exists():
             raise WithdrawalReviewError('حساب صاحب الطلب موقوف — ارفض الطلب أو أعد تفعيل الحساب أولاً')
         wallet = Wallet.objects.select_for_update().get(user=withdrawal.user)
@@ -201,7 +266,8 @@ def approve_withdrawal(withdrawal, *, reviewed_by, admin_notes=''):
 
 def reject_withdrawal(withdrawal, *, reviewed_by, admin_notes=''):
     """Release the held funds back to spendable balance. Raises
-    WithdrawalReviewError if not pending."""
+    WithdrawalReviewError if not pending, or WithdrawalInBatch while the bank
+    is paying it."""
     with transaction.atomic():
         _lock_pending(withdrawal)
         wallet = Wallet.objects.select_for_update().get(user=withdrawal.user)

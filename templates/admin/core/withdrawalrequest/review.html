@@ -1,5 +1,5 @@
 {% extends "admin/base_site.html" %}
-{% load i18n %}
+{% load i18n admin_money %}
 
 {% block content %}
 <div class="flex flex-col gap-6 max-w-2xl">
@@ -9,11 +9,11 @@
     <dl class="grid grid-cols-2 gap-4 text-sm">
       <div>
         <dt class="text-xs text-font-subtle-light dark:text-font-subtle-dark mb-1">المستخدم</dt>
-        <dd><a class="text-primary-600 dark:text-primary-400" href="{% url 'admin:core_user_change' withdrawal.user_id %}">{{ withdrawal.user.username }}</a></dd>
+        <dd><a class="text-primary-600 dark:text-primary-400" href="{% url 'admin-person' withdrawal.user_id %}">{{ withdrawal.user.username }}</a></dd>
       </div>
       <div>
         <dt class="text-xs text-font-subtle-light dark:text-font-subtle-dark mb-1">المبلغ المطلوب</dt>
-        <dd class="font-semibold">{{ withdrawal.amount }}</dd>
+        <dd class="font-semibold">{{ withdrawal.amount|iqd }} د.ع</dd>
       </div>
       <div>
         <dt class="text-xs text-font-subtle-light dark:text-font-subtle-dark mb-1">رقم الحساب أو البطاقة</dt>
@@ -29,6 +29,22 @@
       </div>
     </dl>
   </div>
+
+  {% if flags %}
+  <div class="rounded-default p-5" style="background:#9C621614;border:1px solid #E08A1E;">
+    <h2 class="text-sm font-semibold mb-2" style="color:#9C6216;">⚠ تنبيه «شحن ثم سحب»</h2>
+    <ul class="text-sm" style="color:#9C6216;padding-inline-start:18px;list-style:disc;">
+      {% for f in flags %}<li>{{ f }}</li>{% endfor %}
+    </ul>
+    <p class="text-xs mt-2">التنبيه لا يمنع السحب، لكن الموافقة تحتاج سبباً مكتوباً في الملاحظات. بطاقة مسروقة تُشحن بها محفظة ثم يُسحب المال: أنت الحارس الوحيد هنا.</p>
+  </div>
+  {% endif %}
+
+  {% if in_open_batch %}
+  <div class="rounded-default border border-base-200 dark:border-base-700 bg-white dark:bg-base-800 p-5 text-sm">
+    هذا الطلب في <a class="text-primary-600" href="{% url 'admin-money-transfers' %}">قائمة التحويل #{{ withdrawal.batch_id }}</a>: البنك يحوّله، فلا يُقرَّر من هنا. أخرجه من القائمة أولاً إن أردت قراراً منفرداً.
+  </div>
+  {% endif %}
 
   {% if wallet %}
   <div class="rounded-default border border-base-200 dark:border-base-700 bg-white dark:bg-base-800 p-6">
@@ -51,21 +67,39 @@
         {% if withdrawal.reviewed_at %} بتاريخ {{ withdrawal.reviewed_at }}{% endif %}.
       </p>
       {% if withdrawal.admin_notes %}<p class="text-sm mt-2">{{ withdrawal.admin_notes }}</p>{% endif %}
+    {% elif in_open_batch %}
+      <p class="text-sm">في قائمة التحويل — القرار هناك.</p>
     {% else %}
       <form method="post" id="review-form">
         {% csrf_token %}
         <div class="flex flex-col gap-4">
           <div>
-            <label class="block text-sm font-medium mb-2" for="admin_notes">ملاحظات (إلزامية عند الرفض)</label>
+            <label class="block text-sm font-medium mb-2" for="admin_notes">ملاحظات (إلزامية عند الرفض{% if flags %}، وعند الموافقة رغم التنبيه{% endif %})</label>
             <textarea name="admin_notes" id="admin_notes" rows="3"
                       class="w-full rounded-default border border-base-200 dark:border-base-700 bg-base-50 dark:bg-base-900 px-3 py-2 text-sm"></textarea>
           </div>
+          {% if withdrawal.first_approved_by %}
+          <p class="text-sm">موافقة أولى: {{ withdrawal.first_approved_by }} في {{ withdrawal.first_approved_at|date:"Y-m-d H:i" }}.</p>
+          {% endif %}
+          {% if second_person %}
+          <p class="text-sm" style="color:#9C6216;">مبلغ كبير يحتاج شخصين: {% if withdrawal.first_approved_by %}وافقتَ عليه أولاً، فيعتمده ويحوّله زميل غيرك.{% else %}سجّل موافقتك الأولى، ويعتمده زميل غيرك.{% endif %}</p>
+          {% endif %}
           <div class="flex gap-3">
+            {% if second_person %}
+            {% if not withdrawal.first_approved_by %}
+            <button type="submit" name="decision" value="first"
+                    class="px-5 py-2.5 rounded-default text-white text-sm font-semibold"
+                    style="background:#2E7D57;">
+              موافقة أولى
+            </button>
+            {% endif %}
+            {% else %}
             <button type="submit" name="decision" value="approve"
                     class="px-5 py-2.5 rounded-default text-white text-sm font-semibold"
                     style="background:#2E7D57;">
               اعتماد وصرف المبلغ
             </button>
+            {% endif %}
             <button type="submit" name="decision" value="reject" id="reject-button"
                     class="px-5 py-2.5 rounded-default text-white text-sm font-semibold"
                     style="background:#AC3A31;">
@@ -84,6 +118,12 @@
               alert('سبب الرفض إلزامي.');
               return;
             }
+            if (clicked === 'approve' && !notes && {{ flags|length }} > 0) {
+              e.preventDefault();
+              alert('على هذا السحب تنبيه «شحن ثم سحب»: اكتب سبب موافقتك.');
+              return;
+            }
+            if (clicked === 'first') { return; }
             if (!confirm('تأكيد هذا القرار؟ سيُحرّك أموالًا فورًا.')) {
               e.preventDefault();
             }

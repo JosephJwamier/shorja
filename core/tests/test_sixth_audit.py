@@ -134,7 +134,10 @@ def test_archived_share_pages(w):
     assert x.status_code == 404, x.status_code
 
 
-def test_card_topup_is_not_cash_out(w):
+def test_card_topup_is_not_cash_out(w, settings):
+    # The lock behind CARD_TOPUPS_WITHDRAWABLE=0, the switch back if stolen
+    # cards show up; by default card money is withdrawable since 2026-12-08.
+    settings.CARD_TOPUPS_WITHDRAWABLE = False
     verify(w.buyer)
     Transaction.objects.create(user=w.buyer, transaction_type='payment', amount=5000000, status='completed')
     x = withdraw(w.buyer, 5000000)
@@ -272,8 +275,11 @@ def test_quantity_edit_below_sold(w):
     assert i.status == 'archived', i.status
 
 
-def test_spending_uses_card_money_first_and_refunds_give_it_back(w):
+def test_spending_uses_card_money_first_and_refunds_give_it_back(w, settings):
     from core.services.withdrawals import unspent_topups
+    # Card money is withdrawable since 2026-12-08; the lock is still there
+    # behind CARD_TOPUPS_WITHDRAWABLE=0.
+    settings.CARD_TOPUPS_WITHDRAWABLE = False
     u = user('tp', 100000)
     Transaction.objects.create(user=u, transaction_type='payment', amount=100000, status='completed')
     assert unspent_topups(u) == 100000

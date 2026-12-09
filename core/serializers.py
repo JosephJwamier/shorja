@@ -3874,7 +3874,7 @@ class DepositCreateSerializer(serializers.Serializer):
 class DepositRequestSerializer(serializers.ModelSerializer):
     class Meta:
         model = DepositRequest
-        fields = ['id', 'amount', 'status', 'card_last4', 'reference', 'created_at', 'completed_at']
+        fields = ['id', 'amount', 'fee', 'status', 'card_last4', 'reference', 'created_at', 'completed_at']
 
 
 class WithdrawalCreateSerializer(serializers.Serializer):

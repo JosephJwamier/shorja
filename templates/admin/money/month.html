@@ -1,0 +1,41 @@
+{% extends 'admin/base.html' %}
+{% load admin_money %}
+
+{% comment %}التقرير الشهري (core/money/monthly.py)، يُنزَّل ملف Excel للمحاسب.{% endcomment %}
+
+{% block title %}{{ title }} | {{ site_title }}{% endblock %}
+{% block extrahead %}{{ block.super }}{% include 'admin/people/_style.html' %}{% endblock %}
+{% block branding %}{% include "unfold/helpers/site_branding.html" %}{% endblock %}
+
+{% block content %}
+{% with card="pp-card border border-base-200 dark:border-base-700 bg-white dark:bg-base-800 p-5" sub="text-xs text-font-subtle-light dark:text-font-subtle-dark" %}
+<div class="flex flex-col gap-6">
+  <div class="{{ card }} flex items-center justify-between gap-4 flex-wrap">
+    <div>
+      <h1 class="text-lg font-semibold">التقرير الشهري — {{ data.name }}</h1>
+      <p class="{{ sub }} mt-1">من صفوف الخادم نفسها التي تقرؤها التسوية اليومية، فالشهر يساوي مجموع أيامه.</p>
+    </div>
+    <div class="flex gap-2 flex-wrap">
+      <a class="pp-btn pp-plain" href="?month={{ prev_month }}">→ الشهر السابق</a>
+      {% if next_month %}<a class="pp-btn pp-plain" href="?month={{ next_month }}">الشهر التالي ←</a>{% endif %}
+      <a class="pp-btn pp-primary" href="?month={{ month_value }}&download=1">نزّل ملف Excel</a>
+    </div>
+  </div>
+  <div class="grid grid-cols-1 lg:grid-cols-2 gap-6">
+    {% for title, lines in data.sections %}
+    <div class="{{ card }}">
+      <h2 class="text-sm font-semibold mb-3">{{ title }}</h2>
+      <table class="pp-table">
+        <tr><th>البند</th><th>العدد</th><th>المبلغ (د.ع)</th></tr>
+        {% for label, count, amount in lines %}
+        <tr><td>{{ label }}</td><td class="pp-num">{% if count is not None %}{{ count }}{% endif %}</td><td class="pp-num">{% if amount is not None %}{{ amount|iqd }}{% endif %}</td></tr>
+        {% endfor %}
+      </table>
+    </div>
+    {% endfor %}
+  </div>
+  <div class="{{ card }} text-sm">صافي ما عبر حافّة الحساب هذا الشهر (الداخل ناقص الخارج): <b class="pp-num">{{ data.net|iqd }}</b> د.ع.
+    <a class="text-primary-600" href="{% url 'admin-money-day' %}">التسوية اليومية ←</a></div>
+</div>
+{% endwith %}
+{% endblock %}

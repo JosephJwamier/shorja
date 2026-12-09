@@ -485,6 +485,14 @@ CELERY_BEAT_SCHEDULE = {
         'schedule': crontab(hour=MONITOR_DAILY_REPORT_HOUR, minute=0),
     },
 
+    # The reconciliation's end-of-day snapshot (core/money/tasks.py): what the
+    # bank should hold as the day closed. Each night's is checked against the
+    # one before it and the day's flows.
+    'money-nightly-snapshot': {
+        'task': 'core.money.tasks.take_nightly_snapshot',
+        'schedule': crontab(hour=0, minute=5),
+    },
+
     # Reels
     'cleanup-orphaned-reel-uploads': {
         'task': 'core.tasks.cleanup_orphaned_reel_uploads',
@@ -651,16 +659,13 @@ SWAGGER_SETTINGS = {
     ],
 }
 
-# django-unfold: admin panel theme (Phase 1) + full sidebar (Phase 2).
-# Sidebar groups link to specific model changelists, so every model
-# registered in core/admin.py needs an entry here too — one not registered
-# in core/admin.py yet stays reachable only by direct URL, not the sidebar.
-from django.urls import reverse_lazy  # noqa: E402
-
+# django-unfold: the admin panel's theme. The sidebar lives in
+# core/admin_nav.py, built per request from the staff member's permissions;
+# a table that should appear there gets a line in its sections().
 UNFOLD = {
-    'SITE_TITLE': 'بلة · الإدارة',
-    'SITE_HEADER': 'لوحة تحكم بلة',
-    'SITE_SUBHEADER': 'ReSell Trust',
+    'SITE_TITLE': 'الشورجة · الإدارة',
+    'SITE_HEADER': 'لوحة إدارة الشورجة',
+    'SITE_SUBHEADER': 'إدارة المنصة',
     'SITE_SYMBOL': 'storefront',
     'SHOW_HISTORY': True,
     'SHOW_VIEW_ON_SITE': False,
@@ -683,138 +688,22 @@ UNFOLD = {
     },
     'SIDEBAR': {
         'show_search': True,
-        'show_all_applications': False,
-        'navigation': [
-            {
-                'title': 'المراقبة',
-                'items': [
-                    {'title': 'صحة النظام والنمو', 'icon': 'monitor_heart',
-                     'link': reverse_lazy('admin-monitoring'),
-                     'permission': 'core.monitoring.views.sidebar_permission'},
-                ],
-            },
-            {
-                'title': 'النزاعات',
-                'items': [
-                    {'title': 'مركز حل النزاعات', 'icon': 'balance', 'link': reverse_lazy('admin:core_dispute_changelist'),
-                     'badge': 'core.admin_site.open_disputes', 'badge_variant': 'danger'},
-                    {'title': 'البلاغات', 'icon': 'flag', 'link': reverse_lazy('admin:core_report_changelist'),
-                     'badge': 'core.admin_site.pending_reports', 'badge_variant': 'warning'},
-                ],
-            },
-            {
-                'title': 'المستخدمون والمتاجر',
-                'items': [
-                    {'title': 'المستخدمون', 'icon': 'person', 'link': reverse_lazy('admin:core_user_changelist')},
-                    {'title': 'المتاجر', 'icon': 'storefront', 'link': reverse_lazy('admin:core_userstore_changelist')},
-                    {'title': 'متابعة المتاجر', 'icon': 'favorite', 'link': reverse_lazy('admin:core_storefollow_changelist')},
-                    {'title': 'المواقع والعناوين', 'icon': 'location_on', 'link': reverse_lazy('admin:core_location_changelist')},
-                    {'title': 'المندوبون', 'icon': 'badge', 'link': reverse_lazy('admin:core_representative_changelist')},
-                ],
-            },
-            {
-                'title': 'المنتجات والتصنيفات',
-                'items': [
-                    {'title': 'التصنيفات', 'icon': 'category', 'link': reverse_lazy('admin:core_category_changelist')},
-                    {'title': 'المنتجات', 'icon': 'inventory_2', 'link': reverse_lazy('admin:core_item_changelist')},
-                    {'title': 'سجل تنقّل المنتجات', 'icon': 'route', 'link': reverse_lazy('admin:core_itemlocationhistory_changelist')},
-                ],
-            },
-            {
-                'title': 'البيع والمزادات',
-                'items': [
-                    {'title': 'قوائم السعر الثابت', 'icon': 'sell', 'link': reverse_lazy('admin:core_fixedpricelisting_changelist')},
-                    {'title': 'المزادات', 'icon': 'gavel', 'link': reverse_lazy('admin:core_auctionlisting_changelist')},
-                    {'title': 'اتفاقيات إعادة البيع', 'icon': 'swap_horiz', 'link': reverse_lazy('admin:core_itemtransfer_changelist')},
-                    {'title': 'رسوم التخزين', 'icon': 'warehouse', 'link': reverse_lazy('admin:core_storagefeepayment_changelist')},
-                ],
-            },
-            {
-                'title': 'الحجوزات والمعاملات',
-                'items': [
-                    {'title': 'الحجوزات', 'icon': 'shopping_cart', 'link': reverse_lazy('admin:core_reservation_changelist')},
-                    {'title': 'المعاملات المالية', 'icon': 'receipt_long', 'link': reverse_lazy('admin:core_transaction_changelist')},
-                ],
-            },
-            {
-                'title': 'الثقة والمراسلات',
-                'items': [
-                    {'title': 'التقييمات', 'icon': 'star', 'link': reverse_lazy('admin:core_rating_changelist')},
-                    {'title': 'مراجعات المنتجات', 'icon': 'rate_review', 'link': reverse_lazy('admin:core_productreview_changelist')},
-                    {'title': 'مراجعات المتاجر', 'icon': 'reviews', 'link': reverse_lazy('admin:core_storereview_changelist')},
-                    {'title': 'المحادثات', 'icon': 'forum', 'link': reverse_lazy('admin:core_chat_changelist')},
-                    {'title': 'الرسائل', 'icon': 'chat', 'link': reverse_lazy('admin:core_message_changelist')},
-                ],
-            },
-            {
-                'title': 'التسويق والعروض',
-                'items': [
-                    {'title': 'الكتيّبات والباركود', 'icon': 'qr_code_2', 'link': reverse_lazy('admin:core_campaign_changelist')},
-                    {'title': 'كوبونات المتاجر', 'icon': 'confirmation_number', 'link': reverse_lazy('admin:core_storecoupon_changelist')},
-                    {'title': 'الكوبونات المُجمَّعة', 'icon': 'redeem', 'link': reverse_lazy('admin:core_couponcollection_changelist')},
-                ],
-            },
-            {
-                'title': 'البث المباشر',
-                'items': [
-                    {'title': 'الجلسات الحية', 'icon': 'live_tv', 'link': reverse_lazy('admin:core_livesession_changelist')},
-                    {'title': 'الإعجابات', 'icon': 'thumb_up', 'link': reverse_lazy('admin:core_livesessionlike_changelist')},
-                    {'title': 'التعليقات', 'icon': 'chat_bubble', 'link': reverse_lazy('admin:core_livesessioncomment_changelist')},
-                ],
-            },
-            {
-                'title': 'الريلز',
-                'items': [
-                    {'title': 'الريلز', 'icon': 'movie', 'link': reverse_lazy('admin:core_reel_changelist')},
-                    {'title': 'الإعجابات', 'icon': 'thumb_up', 'link': reverse_lazy('admin:core_reellike_changelist')},
-                    {'title': 'التعليقات', 'icon': 'chat_bubble', 'link': reverse_lazy('admin:core_reelcomment_changelist')},
-                ],
-            },
-            {
-                'title': 'التوصيل',
-                'items': [
-                    {'title': 'شركات التوصيل', 'icon': 'local_shipping', 'link': reverse_lazy('admin:core_deliverycompany_changelist')},
-                    {'title': 'طلبات التوصيل', 'icon': 'package_2', 'link': reverse_lazy('admin:core_deliveryorder_changelist')},
-                    {'title': 'دفعات التوصيل المجمّعة', 'icon': 'merge_type', 'link': reverse_lazy('admin:core_deliverybatch_changelist')},
-                    {'title': 'التسويات النقدية', 'icon': 'price_check', 'link': reverse_lazy('admin:core_cashsettlement_changelist')},
-                ],
-            },
-            {
-                'title': 'التقسيط',
-                'items': [
-                    # الشارة = عدد الطلبات المنتظِرة، فتُرى من أي صفحة في
-                    # اللوحة (core.admin_site.pending_installment_requests).
-                    {'title': 'طلبات وخطط التقسيط', 'icon': 'credit_card',
-                     'link': reverse_lazy('admin:core_installmentplan_changelist'),
-                     'badge': 'core.admin_site.pending_installment_requests',
-                     'badge_variant': 'warning'},
-                    {'title': 'الأقساط المحصَّلة', 'icon': 'event_repeat',
-                     'link': reverse_lazy('admin:core_installmentcollection_changelist')},
-                    {'title': 'إرجاعات التمويل', 'icon': 'undo',
-                     'link': reverse_lazy('admin:core_installmentreversal_changelist')},
-                ],
-            },
-            {
-                'title': 'المال والمحافظ',
-                'items': [
-                    {'title': 'المحافظ', 'icon': 'account_balance_wallet', 'link': reverse_lazy('admin:core_wallet_changelist')},
-                    {'title': 'طلبات الإيداع', 'icon': 'add_card', 'link': reverse_lazy('admin:core_depositrequest_changelist')},
-                    {'title': 'طلبات السحب', 'icon': 'payments', 'link': reverse_lazy('admin:core_withdrawalrequest_changelist'),
-                     'badge': 'core.admin_site.pending_withdrawals', 'badge_variant': 'warning'},
-                    {'title': 'عمليات الدفع (البوابة)', 'icon': 'receipt', 'link': reverse_lazy('admin:core_paymentintent_changelist')},
-                    {'title': 'الإشعارات', 'icon': 'notifications', 'link': reverse_lazy('admin:core_notification_changelist')},
-                ],
-            },
-            {
-                'title': 'الأمان والوصول',
-                'items': [
-                    {'title': 'مجموعات الصلاحيات', 'icon': 'shield_person', 'link': reverse_lazy('admin:auth_group_changelist')},
-                    {'title': 'محاولات الدخول', 'icon': 'lock_clock', 'link': reverse_lazy('admin:axes_accessattempt_changelist')},
-                    {'title': 'أجهزة التحقق بخطوتين', 'icon': 'verified_user', 'link': reverse_lazy('admin:otp_totp_totpdevice_changelist')},
-                    {'title': 'سجل التدقيق', 'icon': 'history', 'link': reverse_lazy('admin:auditlog_logentry_changelist')},
-                ],
-            },
-        ],
+        # The search box opens the Ctrl+K window, which also finds people,
+        # stores, orders, withdrawals and PI- payments (COMMAND below).
+        'command_search': True,
+        # Both are built per request in core/admin_nav.py: sections follow
+        # the work, and each staff member sees only the tables their group
+        # may open. The «كل التطبيقات» drawer is the superuser's.
+        'show_all_applications': 'core.admin_nav.show_all_applications',
+        'navigation': 'core.admin_nav.navigation',
+    },
+    # The unified search (core/people/search.py): a phone, a name, an order
+    # or withdrawal number, or a PI- reference, to the page it belongs to,
+    # among what the staff member may open.
+    'COMMAND': {
+        'search_models': False,
+        'show_history': False,
+        'search_callback': 'core.people.search.command_search',
     },
 }
 
@@ -1280,3 +1169,28 @@ PLATFORM_ACCOUNT_USERNAME = os.environ.get('PLATFORM_ACCOUNT_USERNAME', 'platfor
 #
 # إن تُرك فارغاً يُشتقّ العنوان من الطلب — يصحّ فقط لخادم معنوَن عاماً أصلاً.
 PAYMENT_PUBLIC_BASE_URL = os.environ.get('PAYMENT_PUBLIC_BASE_URL', '')
+
+# رسم بوابة الدفع على شحن المحفظة. تأخذه البوابة من المبلغ المشحون، فيصل إلى
+# المحفظة المبلغ ناقصاً الرسم:
+# - 1% من المبلغ.
+# - لا رسم على ما دون 5,000 د.ع.
+# - يثبت الرسم عند 5,000,000 د.ع: ما فوقها يدفع رسم الخمسة ملايين (50,000).
+# انظر core/services/payments/service.py: topup_fee. التطبيق يعرض الأرقام
+# نفسها في lib/utils/topup_fee.dart.
+TOPUP_FEE_PERCENT = os.environ.get('TOPUP_FEE_PERCENT', '1')
+TOPUP_FEE_FREE_BELOW = os.environ.get('TOPUP_FEE_FREE_BELOW', '5000')
+TOPUP_FEE_FLAT_FROM = os.environ.get('TOPUP_FEE_FLAT_FROM', '5000000')
+
+# هل يُسحب الرصيد المشحون بالبطاقة؟ قرار صاحب المنصّة في 2026-12-08: نعم.
+# إن ظهر احتيال ببطاقات مسروقة (تُشحن ثم تُسحب إلى حساب آخر) فاجعله 0: يعود
+# المشحون للشراء فقط، ويحرّر الدعم حساباً بعينه من topups_withdrawable.
+CARD_TOPUPS_WITHDRAWABLE = os.environ.get('CARD_TOPUPS_WITHDRAWABLE', '1') == '1'
+
+# The money pages (core/money), with the defaults the admin redesign report
+# chose (2026-12-08):
+# - a correction entry above this waits for the owner of the platform;
+# - a withdrawal above this needs two different people, once two may approve;
+# - a bank check differing by less than this is not a difference.
+CORRECTION_MANAGER_ABOVE = int(os.environ.get('CORRECTION_MANAGER_ABOVE', '100000'))
+WITHDRAWAL_TWO_PERSON_ABOVE = int(os.environ.get('WITHDRAWAL_TWO_PERSON_ABOVE', '2000000'))
+RECONCILE_TOLERANCE = int(os.environ.get('RECONCILE_TOLERANCE', '1'))

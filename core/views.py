@@ -30,7 +30,7 @@ from .services.wholesale import (
     refund_rest, request_refund,
 )
 from .services.withdrawals import (
-    WithdrawalReviewError, approve_withdrawal, cancel_withdrawal, not_withdrawable,
+    WithdrawalInBatch, WithdrawalReviewError, approve_withdrawal, cancel_withdrawal, not_withdrawable,
     reject_withdrawal, tell_reviewers, withdrawal_refusal,
 )
 from .services.blocking import CANNOT_MESSAGE, NOT_FOR_YOU, blocked_between, seller_refuses
@@ -5493,8 +5493,8 @@ class ReservationViewSet(mixins.RetrieveModelMixin,
                     delivery_order.confirmed_at = timezone.now()
                     delivery_order.save(update_fields=['status', 'confirmed_at'])
 
-            # Build success message
-            message = 'حُرّرت الدفعة للبائع'
+            # The warranty ended with this press (Reservation.dispute_deadline).
+            message = 'حُرّرت الدفعة للبائع وانتهى ضمان المنتج'
 
             return Response({
                 'success': True,
@@ -6436,7 +6436,8 @@ class DeliveryOrderViewSet(viewsets.ReadOnlyModelViewSet):
         warranty_period = format_days_ar(delivery_order.reservation.warranty_days)
         return Response({
             'success': True,
-            'message': f'تم تأكيد الاستلام. سيُحرَّر المبلغ للبائع تلقائياً خلال {warranty_period}، أو يمكنك تحريره الآن إن لم يكن لديك أي مشكلة',
+            'message': f'تم تأكيد الاستلام. افحص المنتج: لك ضمان {warranty_period} تستطيع فيه الإبلاغ عن مشكلة. '
+                       'إن وجدته سليماً فاضغط «تم التأكد من المنتج»، فيُحرَّر المبلغ للبائع وينتهي الضمان',
             'data': DeliveryOrderSerializer(delivery_order).data
         }, status=status.HTTP_200_OK)
 
@@ -6675,6 +6676,12 @@ class DisputeViewSet(viewsets.ModelViewSet):
             # A settled sale stays settled: the warranty, plus a few days for
             # a complaint about its last day.
             if reservation and reservation.status == 'confirmed':
+                # «تم التأكد من المنتج» ends the warranty there and then.
+                if reservation.buyer_approved:
+                    return Response({
+                        'success': False,
+                        'message': 'أكّد المشتري سلامة المنتج فانتهى ضمانه، ولا يمكن فتح نزاع على هذا الطلب'
+                    }, status=status.HTTP_400_BAD_REQUEST)
                 deadline = reservation.dispute_deadline
                 if deadline and timezone.now() > deadline:
                     return Response({
@@ -10490,6 +10497,10 @@ class WalletViewSet(viewsets.ViewSet):
         wd = get_object_or_404(WithdrawalRequest, pk=withdrawal_id, user=request.user)
         try:
             wd = cancel_withdrawal(wd)
+        except WithdrawalInBatch as e:
+            # The bank is paying it now (core/money/transfers.py).
+            return Response({'success': False, 'message': e.for_owner},
+                            status=status.HTTP_400_BAD_REQUEST)
         except WithdrawalReviewError:
             return Response({'success': False, 'message': 'بُتّ في هذا الطلب ولا يُلغى'},
                             status=status.HTTP_400_BAD_REQUEST)

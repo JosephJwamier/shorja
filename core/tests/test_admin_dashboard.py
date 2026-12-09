@@ -1,13 +1,14 @@
 """
-Phase 4 — the admin index page itself renders the dashboard (as opposed to
-the aggregation math, covered in test_analytics.py).
+Phase 4 — the reports page («نبض المنصة») renders the dashboard (as opposed
+to the aggregation math, covered in test_analytics.py). It was the admin's
+home page until «ما ينتظرك» took that place on 2026-12-09 (test_admin_inbox.py).
 """
 from decimal import Decimal
 
 import pytest
-from django.conf import settings
 from django.core.cache import cache
 from django.test import Client
+from django.urls import reverse
 
 from core.models import User
 
@@ -29,7 +30,7 @@ def test_dashboard_renders_kpi_cards_and_charts():
     client = Client()
     client.force_login(_superuser())
 
-    response = client.get(f'/{settings.ADMIN_URL_PATH}')
+    response = client.get(reverse('admin-reports'))
     assert response.status_code == 200
     html = response.content.decode()
 
@@ -51,7 +52,7 @@ def test_dashboard_shows_all_18_governorates_with_zero_activity():
     client = Client()
     client.force_login(_superuser())
 
-    response = client.get(f'/{settings.ADMIN_URL_PATH}')
+    response = client.get(reverse('admin-reports'))
     html = response.content.decode()
     for name in ('بغداد', 'البصرة', 'نينوى', 'دهوك', 'السليمانية'):
         assert name in html

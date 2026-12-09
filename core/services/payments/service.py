@@ -12,7 +12,9 @@ providers added later that might have no signature at all.
 """
 import logging
 import uuid
+from decimal import ROUND_HALF_UP, Decimal
 
+from django.conf import settings
 from django.db import transaction
 from django.utils import timezone
 
@@ -47,6 +49,20 @@ def _absolute(request, path):
     return request.build_absolute_uri(path)
 
 
+def topup_fee(amount):
+    """What the gateway keeps of a wallet top-up of `amount`, in whole dinars.
+
+    TOPUP_FEE_PERCENT of the amount; nothing below TOPUP_FEE_FREE_BELOW; and
+    above TOPUP_FEE_FLAT_FROM the fee stops growing (it is that amount's fee).
+    """
+    amount = Decimal(amount)
+    if amount < Decimal(settings.TOPUP_FEE_FREE_BELOW):
+        return Decimal('0')
+    base = min(amount, Decimal(settings.TOPUP_FEE_FLAT_FROM))
+    fee = base * Decimal(settings.TOPUP_FEE_PERCENT) / 100
+    return fee.quantize(Decimal('1'), rounding=ROUND_HALF_UP)
+
+
 def create_intent(*, user, provider_name, amount, request,
                   purpose=PaymentIntent.PURPOSE_WALLET_TOPUP, description=""):
     """Opens a payment at the gateway and returns the saved [PaymentIntent].
@@ -66,6 +82,7 @@ def create_intent(*, user, provider_name, amount, request,
         provider=provider.name,
         purpose=purpose,
         amount=amount,
+        fee=topup_fee(amount) if purpose == PaymentIntent.PURPOSE_WALLET_TOPUP else 0,
         currency=currency,
         description=description or "شحن المحفظة",
         reference="PI-%s" % uuid.uuid4().hex[:20],
@@ -156,20 +173,26 @@ def _apply(intent):
         # crediting a wallet it was never meant to touch.
         raise ProviderError("no handler for payment purpose %r" % intent.purpose)
 
+    # The fee was fixed when the payment was opened: the customer was shown
+    # it then, and a payment opened before a change of rate keeps its own.
+    credited = intent.amount - intent.fee
     deposit = DepositRequest.objects.create(
         user=intent.user,
-        amount=intent.amount,
+        amount=credited,
+        fee=intent.fee,
         reference=intent.reference,
         status="completed",
         completed_at=timezone.now(),
     )
     wallet = get_or_create_wallet(intent.user)
-    wallet.credit(intent.amount)
+    wallet.credit(credited)
 
+    # What reached the wallet, not what the card paid: the card-money rule in
+    # services/withdrawals.py (unspent_topups) counts this amount.
     Transaction.objects.create(
         user=intent.user,
         transaction_type="payment",
-        amount=intent.amount,
+        amount=credited,
         status="completed",
     )
 
@@ -177,5 +200,5 @@ def _apply(intent):
     intent.applied_at = timezone.now()
     intent.save(update_fields=["deposit", "applied_at", "state",
                                "last_provider_response", "updated_at"])
-    logger.info("payment %s settled: credited %s to %s",
-                intent.reference, intent.amount, intent.user_id)
+    logger.info("payment %s settled: charged %s, fee %s, credited %s to %s",
+                intent.reference, intent.amount, intent.fee, credited, intent.user_id)

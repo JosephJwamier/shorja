@@ -1,219 +1,212 @@
 {% extends 'admin/base.html' %}
-{% load i18n %}
+{% load humanize admin_money %}
 
-{% block title %}{{ title }} | {{ site_title|default:_('Django site admin') }}{% endblock %}
+{% comment %}
+«ما ينتظرك»: صفحة البداية في اللوحة (core/inbox، 2026-12-09). كل صف شيءٌ
+ينتظر قراراً، المتأخّر أولاً. السياق من core/dashboard.py. الرسوم التي
+كانت هنا انتقلت إلى admin/reports.html («نبض المنصة»).
+{% endcomment %}
+
+{% block title %}ما ينتظرك | {{ site_title }}{% endblock %}
+
+{% block extrahead %}
+  {{ block.super }}
+  {# تُترك مفتوحة طوال اليوم: تحدّث نفسها كل دقيقتين. #}
+  <meta http-equiv="refresh" content="120">
+  <style>
+    .ib-card { border-radius: var(--border-radius, 6px); }
+    .ib-num { font-variant-numeric: tabular-nums; }
+    .ib-late { color:#AC3A31; font-weight:600; }
+    .ib-row-late { box-shadow: inset -3px 0 0 #AC3A31; background: rgba(172,58,49,.05); }
+    .ib-table { width:100%; font-size:.8125rem; border-collapse:collapse; }
+    .ib-table th { text-align:start; font-weight:600; padding:8px; opacity:.7; white-space:nowrap; }
+    .ib-table td { padding:8px; border-top:1px solid rgba(127,127,127,.15); vertical-align:middle; }
+    .ib-dot { display:inline-block; width:10px; height:10px; border-radius:9999px; flex:none; }
+    .ib-warn { background:#C99A06; } .ib-fail { background:#AC3A31; }
+    .ib-btn { font-size:.75rem; padding:4px 10px; border-radius:6px; white-space:nowrap; }
+    .ib-take { background:var(--color-primary-600); color:#fff; }
+    .ib-plain { border:1px solid rgba(127,127,127,.35); }
+  </style>
+{% endblock %}
 
 {% block branding %}
-    {% include "unfold/helpers/site_branding.html" %}
+  {% include "unfold/helpers/site_branding.html" %}
 {% endblock %}
 
 {% block content %}
+{% with card="ib-card border border-base-200 dark:border-base-700 bg-white dark:bg-base-800 p-5" sub="text-xs text-font-subtle-light dark:text-font-subtle-dark" %}
 <div class="flex flex-col gap-6">
 
-  <div class="flex items-center justify-between">
+  {# ----------------------------------------------------------- header #}
+  <div class="flex items-center justify-between gap-4 flex-wrap">
     <div>
-      <h1 class="text-lg font-semibold">نبض المنصة</h1>
-      <p class="text-xs text-font-subtle-light dark:text-font-subtle-dark">
-        آخر تحديث: {{ dashboard.generated_at }} — تُحدَّث كل 5 دقائق
+      <h1 class="text-lg font-semibold">ما ينتظرك</h1>
+      <p class="{{ sub }}">
+        {% if inbox.rows %}
+          {{ inbox.rows|length }} ينتظر قراراً{% if inbox.overdue %}، <span class="ib-late">منها {{ inbox.overdue }} متأخّر</span>{% endif %}
+          — المتأخّر أولاً، ثم الأقرب إلى مهلته
+        {% else %}
+          لا شيء ينتظرك الآن.
+        {% endif %}
       </p>
     </div>
+    {% if inbox.reports_url %}
+      <a href="{{ inbox.reports_url }}" class="text-xs text-primary-600 dark:text-primary-400">نبض المنصة (الرسوم والأرقام) →</a>
+    {% endif %}
   </div>
 
-  {# ---------------------------------------------------------------- KPIs #}
-  <div class="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 gap-4">
-
-    <div class="rounded-default border border-base-200 dark:border-base-700 bg-white dark:bg-base-800 p-5">
-      <div class="text-xs text-font-subtle-light dark:text-font-subtle-dark mb-1">تسجيلات جديدة (اليوم)</div>
-      <div class="text-2xl font-semibold">{{ dashboard.registrations.today }}</div>
-      <div class="text-xs mt-1 text-font-subtle-light dark:text-font-subtle-dark">
-        هذا الأسبوع {{ dashboard.registrations.this_week }} · هذا الشهر {{ dashboard.registrations.this_month }}
-        · نمو أسبوعي
-        <span style="color:{% if dashboard.registrations.growth_pct >= 0 %}#2E7D57{% else %}#AC3A31{% endif %};font-weight:600;">
-          {{ dashboard.registrations.growth_pct }}%
-        </span>
+  {# ------------------------------------------------------------ strip #}
+  {% if inbox.strip %}
+  <div class="grid grid-cols-2 lg:grid-cols-4 gap-4">
+    {% if inbox.strip.shows_orders %}
+      <div class="{{ card }}">
+        <div class="{{ sub }} mb-1">طلبات اليوم</div>
+        <div class="text-2xl font-semibold ib-num">{{ inbox.strip.orders_today|iqd }}</div>
+        <div class="{{ sub }} mt-1">مدفوعة منذ منتصف الليل</div>
       </div>
-    </div>
-
-    <div class="rounded-default border border-base-200 dark:border-base-700 bg-white dark:bg-base-800 p-5">
-      <div class="text-xs text-font-subtle-light dark:text-font-subtle-dark mb-1">مستخدمون نشطون (7 أيام)</div>
-      <div class="text-2xl font-semibold">{{ dashboard.active_users }}</div>
-    </div>
-
-    <div class="rounded-default border border-base-200 dark:border-base-700 bg-white dark:bg-base-800 p-5">
-      <div class="text-xs text-font-subtle-light dark:text-font-subtle-dark mb-1">إجمالي المبيعات GMV (30 يوم)</div>
-      <div class="text-2xl font-semibold">{{ dashboard.gmv.gmv }}</div>
-      <div class="text-xs mt-1 text-font-subtle-light dark:text-font-subtle-dark">{{ dashboard.gmv.orders }} طلب مكتمل</div>
-    </div>
-
-    <div class="rounded-default border border-base-200 dark:border-base-700 bg-white dark:bg-base-800 p-5">
-      <div class="text-xs text-font-subtle-light dark:text-font-subtle-dark mb-1">نزاعات مفتوحة</div>
-      <div class="text-2xl font-semibold" style="{% if dashboard.disputes.open_count > 0 %}color:#AC3A31{% endif %}">
-        {{ dashboard.disputes.open_count }}
+      <div class="{{ card }}">
+        <div class="{{ sub }} mb-1">مبيعات اليوم</div>
+        <div class="text-2xl font-semibold ib-num">{{ inbox.strip.sales_today|iqd }} د.ع</div>
       </div>
-      <div class="text-xs mt-1 text-font-subtle-light dark:text-font-subtle-dark">
-        {% if dashboard.disputes.avg_resolution_hours %}
-          متوسط الحل {{ dashboard.disputes.avg_resolution_hours }} ساعة (30 يوم)
-        {% else %}
-          لا نزاعات محسومة مؤخرًا
-        {% endif %}
+    {% endif %}
+    {% if inbox.strip.shows_money %}
+      <div class="{{ card }}">
+        <div class="{{ sub }} mb-1">أموال محجوزة لدى المنصة</div>
+        <div class="text-2xl font-semibold ib-num">{{ inbox.strip.held|iqd }} د.ع</div>
+        <div class="{{ sub }} mt-1">دفعها مشترون ولم تُسلَّم للبائعين بعد</div>
       </div>
-      <a href="{% url 'admin:core_dispute_changelist' %}" class="text-xs text-primary-600 dark:text-primary-400">فتح مركز النزاعات →</a>
-    </div>
-
-    <div class="rounded-default border border-base-200 dark:border-base-700 bg-white dark:bg-base-800 p-5">
-      <div class="text-xs text-font-subtle-light dark:text-font-subtle-dark mb-1">طلبات سحب معلّقة</div>
-      <div class="text-2xl font-semibold">{{ dashboard.withdrawals.pending_count }}</div>
-      <div class="text-xs mt-1 text-font-subtle-light dark:text-font-subtle-dark">بقيمة {{ dashboard.withdrawals.pending_amount }}</div>
-      <a href="{% url 'admin:core_withdrawalrequest_changelist' %}" class="text-xs text-primary-600 dark:text-primary-400">مراجعة الطلبات →</a>
-    </div>
-
-    <div class="rounded-default border border-base-200 dark:border-base-700 bg-white dark:bg-base-800 p-5">
-      <div class="text-xs text-font-subtle-light dark:text-font-subtle-dark mb-1">طلبات تقسيط بانتظار الاتصال</div>
-      <div class="text-2xl font-semibold">{{ dashboard.installment_requests.pending_count }}</div>
-      <div class="text-xs mt-1 text-font-subtle-light dark:text-font-subtle-dark">بقيمة {{ dashboard.installment_requests.pending_amount }}</div>
-      <a href="{% url 'admin:core_installmentplan_changelist' %}?state__exact=requested" class="text-xs text-primary-600 dark:text-primary-400">مراجعة الطلبات →</a>
-    </div>
-
-    <div class="rounded-default border border-base-200 dark:border-base-700 bg-white dark:bg-base-800 p-5">
-      <div class="text-xs text-font-subtle-light dark:text-font-subtle-dark mb-1">بث مباشر الآن</div>
-      <div class="text-2xl font-semibold">{{ dashboard.live_now.sessions }}</div>
-      <div class="text-xs mt-1 text-font-subtle-light dark:text-font-subtle-dark">{{ dashboard.live_now.viewers }} مشاهد</div>
-    </div>
-
-    <div class="rounded-default border border-base-200 dark:border-base-700 bg-white dark:bg-base-800 p-5">
-      <div class="text-xs text-font-subtle-light dark:text-font-subtle-dark mb-1">دخل المنصة (30 يوم)</div>
-      <div class="text-2xl font-semibold">{{ dashboard.platform_income.net }}</div>
-      <div class="text-xs mt-1 text-font-subtle-light dark:text-font-subtle-dark">
-        عمولات {{ dashboard.platform_income.commission }} + تقسيط {{ dashboard.platform_income.installment_fee }}
-        − كوبونات {{ dashboard.platform_income.coupon_subsidy }} · الرصيد الآن {{ dashboard.platform_income.balance }}
+      <div class="{{ card }}">
+        <div class="{{ sub }} mb-1">سحوبات تنتظر التحويل</div>
+        <div class="text-2xl font-semibold ib-num">{{ inbox.strip.payouts_total|iqd }} د.ع</div>
+        <div class="{{ sub }} mt-1">{{ inbox.strip.payouts_count }} طلب</div>
       </div>
-    </div>
-
-    <div class="rounded-default border border-base-200 dark:border-base-700 bg-white dark:bg-base-800 p-5">
-      <div class="text-xs text-font-subtle-light dark:text-font-subtle-dark mb-1">عمولات المندوبين (30 يوم)</div>
-      <div class="text-2xl font-semibold">{{ dashboard.commissions.total }}</div>
-      <div class="text-xs mt-1 text-font-subtle-light dark:text-font-subtle-dark">{{ dashboard.commissions.count }} عملية</div>
-    </div>
-
-    <div class="rounded-default border border-base-200 dark:border-base-700 bg-white dark:bg-base-800 p-5">
-      <div class="text-xs text-font-subtle-light dark:text-font-subtle-dark mb-1">متاجر نشطة</div>
-      <div class="text-2xl font-semibold">{{ dashboard.active_stores }}</div>
-    </div>
-
-    <div class="rounded-default border border-base-200 dark:border-base-700 bg-white dark:bg-base-800 p-5">
-      <div class="text-xs text-font-subtle-light dark:text-font-subtle-dark mb-1">محافظ بأرصدة غير طبيعية</div>
-      <div class="text-2xl font-semibold" style="{% if dashboard.wallet_anomalies > 0 %}color:#AC3A31{% endif %}">
-        {{ dashboard.wallet_anomalies }}
-      </div>
-      {% if dashboard.wallet_anomalies > 0 %}
-        <a href="{% url 'admin:core_wallet_changelist' %}?anomaly=negative" class="text-xs text-primary-600 dark:text-primary-400">مراجعة فورية →</a>
-      {% endif %}
-    </div>
-
+    {% endif %}
   </div>
+  {% endif %}
 
-  {# ------------------------------------------------------------- Charts #}
-  <div class="grid grid-cols-1 lg:grid-cols-2 gap-4">
-    <div class="rounded-default border border-base-200 dark:border-base-700 bg-white dark:bg-base-800 p-5">
-      <h2 class="text-sm font-semibold mb-3">التسجيلات (آخر 30 يوم)</h2>
-      <canvas id="registrations-chart" height="90"></canvas>
-    </div>
-    <div class="rounded-default border border-base-200 dark:border-base-700 bg-white dark:bg-base-800 p-5">
-      <h2 class="text-sm font-semibold mb-3">المبيعات (آخر 30 يوم)</h2>
-      <canvas id="sales-chart" height="90"></canvas>
-    </div>
-  </div>
-
-  {# --------------------------------------------------- Top lists + governorates #}
-  <div class="grid grid-cols-1 lg:grid-cols-3 gap-4">
-
-    <div class="rounded-default border border-base-200 dark:border-base-700 bg-white dark:bg-base-800 p-5">
-      <h2 class="text-sm font-semibold mb-3">أعلى الفئات مبيعًا (30 يوم)</h2>
-      <div class="flex flex-col gap-2 text-sm">
-        {% for row in dashboard.top_categories %}
-          <div class="flex justify-between">
-            <span>{{ row.name }}</span>
-            <span class="text-font-subtle-light dark:text-font-subtle-dark">{{ row.total }} · {{ row.orders }} طلب</span>
-          </div>
-        {% empty %}
-          <div class="text-font-subtle-light dark:text-font-subtle-dark">لا مبيعات بعد.</div>
-        {% endfor %}
-      </div>
-    </div>
-
-    <div class="rounded-default border border-base-200 dark:border-base-700 bg-white dark:bg-base-800 p-5">
-      <h2 class="text-sm font-semibold mb-3">أعلى المتاجر أداءً (30 يوم)</h2>
-      <div class="flex flex-col gap-2 text-sm">
-        {% for row in dashboard.top_stores %}
-          <div class="flex justify-between">
-            <span>{{ row.name }}</span>
-            <span class="text-font-subtle-light dark:text-font-subtle-dark">{{ row.total }} · {{ row.orders }} طلب</span>
-          </div>
-        {% empty %}
-          <div class="text-font-subtle-light dark:text-font-subtle-dark">لا مبيعات بعد.</div>
-        {% endfor %}
-      </div>
-    </div>
-
-    <div class="rounded-default border border-base-200 dark:border-base-700 bg-white dark:bg-base-800 p-5">
-      <h2 class="text-sm font-semibold mb-3">المحافظات النشطة (30 يوم)</h2>
-      <div class="flex flex-col gap-2">
-        {% for row in dashboard.active_governorates %}
-          <div class="text-xs">
-            <div class="flex justify-between mb-1">
-              <span>{{ row.name }}</span>
-              <span class="text-font-subtle-light dark:text-font-subtle-dark">{{ row.orders }}</span>
+  {# ----------------------------------------------------------- health #}
+  {% if inbox.health is not None %}
+    {% if inbox.health %}
+      <div class="{{ card }}">
+        <div class="flex items-center justify-between mb-3">
+          <h2 class="text-sm font-semibold">تنبيهات المنصة</h2>
+          <a href="{% url 'admin-monitoring' %}" class="text-xs text-primary-600 dark:text-primary-400">صفحة المراقبة →</a>
+        </div>
+        <div class="flex flex-col gap-2 text-sm">
+          {% for p in inbox.health %}
+            <div class="flex items-start gap-2">
+              <span class="ib-dot {% if p.status == 'fail' %}ib-fail{% else %}ib-warn{% endif %}" style="margin-top:6px"></span>
+              <div>
+                <span class="font-semibold">{{ p.title }}</span>{% if p.value %}: {{ p.value }}{% endif %}
+                {% if p.detail %}<div class="{{ sub }}">{{ p.detail }}</div>{% endif %}
+              </div>
             </div>
-            <div class="h-1.5 rounded-full bg-base-100 dark:bg-base-700 overflow-hidden">
-              {% if dashboard.active_governorates.0.orders %}
-                <div class="h-full rounded-full" style="width:{% widthratio row.orders dashboard.active_governorates.0.orders 100 %}%;background:var(--color-primary-600);"></div>
+          {% endfor %}
+        </div>
+      </div>
+    {% else %}
+      <div class="{{ sub }}">✓ لا تنبيهات من المراقبة.</div>
+    {% endif %}
+  {% endif %}
+
+  {# ----------------------------------------------------------- queues #}
+  {% if inbox.queues %}
+  <div class="flex flex-wrap gap-2">
+    {% for q in inbox.queues %}
+      <a href="{{ q.link }}" class="ib-card border border-base-200 dark:border-base-700 bg-white dark:bg-base-800 px-3 py-2 flex items-center gap-2 text-xs"
+         title="المهلة {{ q.sla_hours }} ساعة">
+        <span class="material-symbols-outlined" style="font-size:18px">{{ q.icon }}</span>
+        <span>{{ q.title }}</span>
+        <span class="font-semibold ib-num">{{ q.waiting }}</span>
+        {% if q.overdue %}<span class="ib-late ib-num">· {{ q.overdue }} متأخّر</span>{% endif %}
+      </a>
+    {% endfor %}
+  </div>
+  {% endif %}
+
+  {# ------------------------------------------------------------- rows #}
+  {% if inbox.rows %}
+  <div class="{{ card }}" style="padding:0;overflow-x:auto">
+    <table class="ib-table">
+      <thead>
+        <tr><th>الطابور</th><th>الأمر</th><th>المهلة</th><th>من يعمل عليها</th><th></th></tr>
+      </thead>
+      <tbody>
+        {% for row in inbox.rows %}
+          <tr class="{% if row.overdue %}ib-row-late{% endif %}">
+            <td style="white-space:nowrap">
+              <span class="material-symbols-outlined" style="font-size:16px;vertical-align:middle">{{ row.icon }}</span>
+              {{ row.queue_title }}
+            </td>
+            <td>
+              <a href="{{ row.link }}" class="hover:underline">{{ row.summary }}</a>
+              {% if row.person_link %}
+                <a href="{{ row.person_link }}" title="صفحة صاحبها: المحفظة والطلبات والنزاعات"
+                   class="material-symbols-outlined text-primary-600 dark:text-primary-400" style="font-size:16px;vertical-align:middle">person</a>
               {% endif %}
-            </div>
-          </div>
+            </td>
+            <td style="white-space:nowrap" title="{{ row.due|date:'Y-m-d H:i' }}">
+              <span class="{% if row.overdue %}ib-late{% endif %}">{{ row.left }}</span>
+            </td>
+            <td style="white-space:nowrap">
+              {% if row.mine %}
+                <span class="font-semibold">معك</span> <span class="{{ sub }}">حتى {{ row.claim.expires_at|time:'H:i' }}</span>
+              {% elif row.claim %}
+                {{ row.claim.claimed_by }} <span class="{{ sub }}">حتى {{ row.claim.expires_at|time:'H:i' }}</span>
+              {% else %}
+                <span class="{{ sub }}">—</span>
+              {% endif %}
+            </td>
+            <td style="white-space:nowrap">
+              <form method="post" action="{{ inbox.claim_url }}" class="inline">
+                {% csrf_token %}
+                <input type="hidden" name="key" value="{{ row.key }}">
+                {% if row.mine %}
+                  <a href="{{ row.link }}" class="ib-btn ib-take">افتحها</a>
+                  <button type="submit" name="do" value="release" class="ib-btn ib-plain">اتركها</button>
+                {% elif row.claim %}
+                  <a href="{{ row.link }}" class="ib-btn ib-plain">اطّلع</a>
+                  {% if user.is_superuser %}
+                    <button type="submit" name="do" value="release" class="ib-btn ib-plain" title="حرّرها من {{ row.claim.claimed_by }}">حرّرها</button>
+                  {% endif %}
+                {% else %}
+                  <button type="submit" name="do" value="take" class="ib-btn ib-take">خذها</button>
+                {% endif %}
+              </form>
+            </td>
+          </tr>
         {% endfor %}
-      </div>
-    </div>
-
+      </tbody>
+    </table>
   </div>
+  {% endif %}
+
+  {# -------------------------------------------------------- decisions #}
+  {% if inbox.decisions is not None %}
+  <div class="{{ card }}">
+    <div class="flex items-center justify-between mb-3">
+      <h2 class="text-sm font-semibold">آخر قرارات الموظفين</h2>
+      <a href="{% url 'admin:auditlog_logentry_changelist' %}" class="text-xs text-primary-600 dark:text-primary-400">سجل التدقيق كاملاً →</a>
+    </div>
+    {% if inbox.decisions %}
+      <table class="ib-table">
+        <tbody>
+          {% for d in inbox.decisions %}
+            <tr>
+              <td class="{{ sub }}" style="white-space:nowrap">{{ d.when|naturaltime }}</td>
+              <td style="white-space:nowrap">{{ d.who }}</td>
+              <td>{{ d.table }}: {{ d.what }}</td>
+              <td>{{ d.change }}</td>
+            </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    {% else %}
+      <div class="{{ sub }}">لم يتّخذ أحدٌ قراراً بعد.</div>
+    {% endif %}
+  </div>
+  {% endif %}
 
 </div>
-
-{{ dashboard.registrations_series|json_script:"registrations-series-data" }}
-{{ dashboard.sales_series|json_script:"sales-series-data" }}
-<script>
-(function () {
-  var style = getComputedStyle(document.documentElement);
-  var primary = style.getPropertyValue('--color-primary-600').trim();
-  var gridColor = style.getPropertyValue('--color-base-200').trim();
-
-  var regSeries = JSON.parse(document.getElementById('registrations-series-data').textContent);
-  var salesSeries = JSON.parse(document.getElementById('sales-series-data').textContent);
-
-  var commonScales = {
-    x: { grid: { display: false } },
-    y: { beginAtZero: true, grid: { color: gridColor } },
-  };
-
-  new Chart(document.getElementById('registrations-chart'), {
-    type: 'line',
-    data: {
-      labels: regSeries.map(function (d) { return d.date.slice(5); }),
-      datasets: [{
-        data: regSeries.map(function (d) { return d.value; }),
-        borderColor: primary, backgroundColor: primary, tension: 0.3, pointRadius: 0, fill: false,
-      }],
-    },
-    options: { plugins: { legend: { display: false } }, scales: commonScales },
-  });
-
-  new Chart(document.getElementById('sales-chart'), {
-    type: 'bar',
-    data: {
-      labels: salesSeries.map(function (d) { return d.date.slice(5); }),
-      datasets: [{ data: salesSeries.map(function (d) { return d.value; }), backgroundColor: primary }],
-    },
-    options: { plugins: { legend: { display: false } }, scales: commonScales },
-  });
-})();
-</script>
+{% endwith %}
 {% endblock %}

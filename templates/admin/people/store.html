@@ -1,0 +1,129 @@
+{% extends 'admin/base.html' %}
+{% load humanize admin_money %}
+
+{% comment %}
+صفحة المتجر (core/people، 2026-12-09): الشارات وزرّ تغييرها مع معناها،
+المنتجات، مؤشرات الثقة، والطلبات من الخارج المتأخرة. السياق من
+profile.store_context.
+{% endcomment %}
+
+{% block title %}{{ store.name }} | {{ site_title }}{% endblock %}
+
+{% block extrahead %}{{ block.super }}{% include 'admin/people/_style.html' %}{% endblock %}
+
+{% block branding %}{% include "unfold/helpers/site_branding.html" %}{% endblock %}
+
+{% block content %}
+{% with card="pp-card border border-base-200 dark:border-base-700 bg-white dark:bg-base-800 p-5" sub="text-xs text-font-subtle-light dark:text-font-subtle-dark" %}
+<div class="flex flex-col gap-6">
+
+  {# ----------------------------------------------------------- header #}
+  <div class="{{ card }} flex items-start justify-between gap-4 flex-wrap">
+    <div>
+      <h1 class="text-lg font-semibold">{{ store.name }}</h1>
+      <div class="flex flex-wrap gap-2 mt-2">
+        {% if store.suspended_by_admin %}<span class="pp-chip pp-chip-red">أوقفته الإدارة</span>
+        {% elif store.is_active %}<span class="pp-chip pp-chip-green">يعمل</span>
+        {% else %}<span class="pp-chip">أغلقه صاحبه</span>{% endif %}
+        {% if store.level %}<span class="pp-chip">المستوى: {{ store.get_level_display }}</span>{% endif %}
+        <span class="pp-chip">التقييم {{ store.rating }}</span>
+      </div>
+      <div class="{{ sub }} mt-2">
+        صاحبه:
+        {% if owner_link %}<a href="{{ owner_link }}" class="text-primary-600 dark:text-primary-400">{{ owner.get_full_name|default:owner.username }}</a>{% else %}{{ owner.username }}{% endif %}
+        · منذ {{ store.created_at|date:"Y-m-d" }}
+        {% if store.phone_number %}· <span dir="ltr">{{ store.phone_number }}</span>{% endif %}
+      </div>
+    </div>
+    <a href="{{ edit_link }}" class="pp-btn pp-plain">صفحة المتجر في الجدول</a>
+  </div>
+
+  {# ----------------------------------------------------------- badges #}
+  <div class="{{ card }}">
+    <h2 class="text-sm font-semibold mb-3">الشارات</h2>
+    <table class="pp-table">
+      <tbody>
+      {% for b in badges %}
+        <tr>
+          <td style="white-space:nowrap">
+            <span class="font-semibold">{{ b.name }}</span>
+            {% if b.active %}<span class="pp-chip pp-chip-green">له</span>{% else %}<span class="pp-chip">ليس له</span>{% endif %}
+          </td>
+          <td>
+            <div>{{ b.meaning }}</div>
+            {% if b.active %}
+              <div class="{{ sub }}">مُنحت {{ b.active.granted_at|date:"Y-m-d" }}{% if b.active.granted_by %} — {{ b.active.granted_by }}{% endif %}{% if b.active.note %} · {{ b.active.note }}{% endif %}</div>
+            {% endif %}
+          </td>
+          <td style="min-width:240px">
+            {% if b.can_change %}
+              <form method="post" action="{% url 'admin-store-badge' store.pk %}" class="flex gap-2">
+                {% csrf_token %}
+                <input type="hidden" name="kind" value="{{ b.kind }}">
+                <input class="pp-input" name="reason" maxlength="150" placeholder="السبب (إلزامي)" required>
+                {% if b.active %}
+                  <button class="pp-btn pp-plain" type="submit" name="do" value="revoke">اسحبها</button>
+                {% else %}
+                  <button class="pp-btn pp-primary" type="submit" name="do" value="grant">امنحها</button>
+                {% endif %}
+              </form>
+            {% endif %}
+          </td>
+        </tr>
+      {% endfor %}
+      </tbody>
+    </table>
+  </div>
+
+  {# ------------------------------------------------------ products and trust #}
+  <div class="grid grid-cols-1 lg:grid-cols-2 gap-4">
+    <div class="{{ card }}">
+      <h2 class="text-sm font-semibold mb-3">المنتجات</h2>
+      <div class="flex flex-wrap gap-2">
+        {% for p in products %}
+          {% if p.link %}<a href="{{ p.link }}" class="pp-chip">{{ p.status }}: <span class="pp-num">{{ p.count }}</span></a>
+          {% else %}<span class="pp-chip">{{ p.status }}: <span class="pp-num">{{ p.count }}</span></span>{% endif %}
+        {% endfor %}
+      </div>
+    </div>
+    <div class="{{ card }}">
+      <h2 class="text-sm font-semibold mb-3">مؤشرات الثقة</h2>
+      <dl class="pp-money grid grid-cols-3 gap-3">
+        <div><dt>نزاعات من المبيعات</dt>
+          <dd class="pp-num {% if trust.dispute_rate and trust.dispute_rate >= 5 %}pp-red{% endif %}">
+            {% if trust.dispute_rate is not None %}{{ trust.dispute_rate }}%{% else %}—{% endif %}</dd>
+          <div class="{{ sub }}">{{ trust.disputed }} من {{ trust.paid }} بيعة مدفوعة</div></div>
+        <div><dt>من الدفع إلى باب المشتري</dt>
+          <dd class="pp-num">{% if trust.delivery_days is not None %}{{ trust.delivery_days }} يوم{% else %}—{% endif %}</dd></div>
+        <div><dt>بلاغات آخر 90 يوماً</dt>
+          <dd class="pp-num {% if trust.reports_90 %}pp-red{% endif %}">{{ trust.reports_90 }}</dd></div>
+      </dl>
+    </div>
+  </div>
+
+  {# ------------------------------------------------------- abroad, orders #}
+  {% if abroad_late %}
+  <div class="{{ card }}">
+    <h2 class="text-sm font-semibold mb-3 pp-red">طلبات من الخارج تجاوزت موعدها</h2>
+    <table class="pp-table">
+      <thead><tr><th>#</th><th>المنتج</th><th>المشتري</th><th>الموعد المعلن</th><th>رقم التتبّع</th></tr></thead>
+      <tbody>
+      {% for r in abroad_late %}
+        <tr><td><a href="{{ r.link }}" class="hover:underline">{{ r.pk }}</a></td><td>{{ r.title }}</td><td>{{ r.buyer }}</td>
+            <td class="pp-red">{{ r.due|date:"Y-m-d" }}</td><td dir="ltr">{{ r.tracking|default:"—" }}</td></tr>
+      {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% endif %}
+
+  {% if orders is not None %}
+  <div class="{{ card }}">
+    <h2 class="text-sm font-semibold mb-3">آخر مبيعاته</h2>
+    {% include 'admin/people/_orders.html' with rows=orders other_label="المشتري" %}
+  </div>
+  {% endif %}
+
+</div>
+{% endwith %}
+{% endblock %}

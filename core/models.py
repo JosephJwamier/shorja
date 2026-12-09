@@ -90,9 +90,9 @@ class User(AbstractUser):
     # verification, and password reset (only one can be pending at a time —
     # requesting a new one for any purpose invalidates the previous one).
     VERIFICATION_PURPOSE_CHOICES = [
-        ('email', 'Email Verification'),
-        ('phone', 'Phone Verification'),
-        ('password_reset', 'Password Reset'),
+        ('email', 'تحقق البريد الإلكتروني'),
+        ('phone', 'تحقق الهاتف'),
+        ('password_reset', 'استعادة كلمة المرور'),
     ]
     verification_code = models.CharField(max_length=6, null=True, blank=True)
     verification_code_purpose = models.CharField(
@@ -176,10 +176,10 @@ class User(AbstractUser):
 class Location(models.Model):
     """Location model for items and users"""
     LOCATION_TYPE_CHOICES = [
-        ('user_address', 'User Address'),
-        ('warehouse', 'Warehouse'),
-        ('store', 'Store'),
-        ('other', 'Other'),
+        ('user_address', 'عنوان مستخدم'),
+        ('warehouse', 'مخزن'),
+        ('store', 'متجر'),
+        ('other', 'أخرى'),
     ]
 
     user = models.ForeignKey(User, on_delete=models.CASCADE, related_name='locations', null=True, blank=True)
@@ -503,10 +503,10 @@ PACKAGE_SIZE_UNITS = {'small': 1, 'medium': 2, 'large': 4, 'bulky': 8}
 class Item(models.Model):
     """Core item model"""
     CONDITION_CHOICES = [
-        ('new', 'New'),
-        ('like_new', 'Like New'),
-        ('used', 'Used'),
-        ('unknown', 'Unknown'),
+        ('new', 'جديد'),
+        ('like_new', 'شبه جديد'),
+        ('used', 'مستعمل'),
+        ('unknown', 'غير معروف'),
     ]
     # اختُصرت من خمس درجات (new/like_new/good/fair/poor) إلى أربع. الثلاث
     # الوسطى كانت تطلب من البائع حكماً على بضاعته بدقة لا يملكها ولا
@@ -517,12 +517,12 @@ class Item(models.Model):
     # لا منطق في الخادم يقرأ القيمة (بحثت: choices فقط)، فالتبديل وصفي.
 
     STATUS_CHOICES = [
-        ('draft', 'Draft'),
-        ('active', 'Active'),
-        ('reserved', 'Reserved'),
-        ('sold', 'Sold'),
-        ('transferred', 'Transferred'),
-        ('archived', 'Archived'),
+        ('draft', 'مسودة'),
+        ('active', 'نشط'),
+        ('reserved', 'محجوز'),
+        ('sold', 'مُباع'),
+        ('transferred', 'منقول لتاجر آخر'),
+        ('archived', 'مؤرشف'),
     ]
 
     # Ownership
@@ -836,11 +836,11 @@ class FixedPriceListing(models.Model):
 class AuctionListing(models.Model):
     """Auction sale listing"""
     STATUS_CHOICES = [
-        ('upcoming', 'Upcoming'),
-        ('active', 'Active'),
-        ('ended', 'Ended'),
-        ('completed', 'Completed'),
-        ('cancelled', 'Cancelled'),
+        ('upcoming', 'قادم'),
+        ('active', 'جارٍ'),
+        ('ended', 'انتهى'),
+        ('completed', 'مكتمل'),
+        ('cancelled', 'ملغى'),
     ]
 
     item = models.OneToOneField(Item, on_delete=models.CASCADE, related_name='auction_listing')
@@ -942,18 +942,18 @@ class ItemTransfer(models.Model):
       still charge the reseller storage fees
     """
     STATUS_CHOICES = [
-        ('pending', 'Pending Approval'),
-        ('active', 'Active'),
-        ('rejected', 'Rejected'),
-        ('completed', 'Completed'),
-        ('cancelled', 'Cancelled'),
-        ('expired', 'Expired'),
+        ('pending', 'بانتظار الموافقة'),
+        ('active', 'سارية'),
+        ('rejected', 'مرفوضة'),
+        ('completed', 'مكتملة'),
+        ('cancelled', 'ملغاة'),
+        ('expired', 'منتهية'),
     ]
 
     STORAGE_FEE_TYPE_CHOICES = [
-        ('none', 'No Storage Fee'),
-        ('flat_rate', 'Flat Rate per Period'),
-        ('percentage', 'Percentage of Resale Price'),
+        ('none', 'بلا رسوم تخزين'),
+        ('flat_rate', 'مبلغ ثابت لكل فترة'),
+        ('percentage', 'نسبة من سعر إعادة البيع'),
     ]
 
     item = models.ForeignKey(Item, on_delete=models.CASCADE, related_name='transfers')
@@ -1196,10 +1196,10 @@ class ItemTransfer(models.Model):
 class StorageFeePayment(models.Model):
     """Track storage fee payments for item transfers"""
     STATUS_CHOICES = [
-        ('pending', 'Pending'),
-        ('paid', 'Paid'),
-        ('overdue', 'Overdue'),
-        ('waived', 'Waived'),
+        ('pending', 'مستحقة'),
+        ('paid', 'مدفوعة'),
+        ('overdue', 'متأخرة'),
+        ('waived', 'مُعفاة'),
     ]
 
     transfer = models.ForeignKey(ItemTransfer, on_delete=models.CASCADE, related_name='storage_fee_payments')
@@ -1254,13 +1254,13 @@ class Reservation(models.Model):
       refunded  -> buyer was refunded (in full or in part) via dispute resolution.
     """
     STATUS_CHOICES = [
-        ('pending', 'Pending'),
-        ('confirmed', 'Confirmed'),
-        ('completed', 'Completed'),
-        ('expired', 'Expired'),
-        ('cancelled', 'Cancelled'),
-        ('disputed', 'Disputed'),
-        ('refunded', 'Refunded'),
+        ('pending', 'معلّق'),
+        ('confirmed', 'مؤكَّد'),
+        ('completed', 'مكتمل'),
+        ('expired', 'منتهي'),
+        ('cancelled', 'ملغى'),
+        ('disputed', 'عليه نزاع'),
+        ('refunded', 'مُسترَد'),
     ]
 
     item = models.ForeignKey(Item, on_delete=models.CASCADE, related_name='reservations')
@@ -1679,7 +1679,13 @@ class Reservation(models.Model):
 
     @property
     def dispute_deadline(self):
-        """The warranty, plus a few days for a complaint about its last day."""
+        """The warranty, plus a few days for a complaint about its last day.
+
+        Pressing «تم التأكد من المنتج» (buyer_approved) ends it there and then:
+        the buyer was told they give up what was left of the warranty, and the
+        seller may withdraw the money at once (services/withdrawals.py)."""
+        if self.buyer_approved and self.buyer_approved_at:
+            return self.buyer_approved_at
         since = (self.received_at or self.buyer_approved_at
                  or self.payment_released_at or self.completed_at)
         return since and since + timedelta(days=self.warranty_days + settings.DISPUTE_GRACE_DAYS)
@@ -1724,17 +1730,17 @@ class Reservation(models.Model):
 class Dispute(models.Model):
     """Dispute resolution system"""
     STATUS_CHOICES = [
-        ('open', 'Open'),
-        ('investigating', 'Investigating'),
-        ('resolved', 'Resolved'),
-        ('closed', 'Closed'),
+        ('open', 'مفتوح'),
+        ('investigating', 'قيد التحقيق'),
+        ('resolved', 'محسوم'),
+        ('closed', 'مغلق'),
     ]
 
     RESOLUTION_CHOICES = [
-        ('refund_buyer', 'Refund to Buyer'),
-        ('pay_seller', 'Pay Seller'),
-        ('partial_refund', 'Partial Refund'),
-        ('no_action', 'No Action'),
+        ('refund_buyer', 'إرجاع المبلغ للمشتري'),
+        ('pay_seller', 'الدفع للبائع'),
+        ('partial_refund', 'إرجاع جزئي'),
+        ('no_action', 'لا إجراء'),
     ]
 
     item = models.ForeignKey(Item, on_delete=models.CASCADE, related_name='disputes')
@@ -2081,17 +2087,17 @@ class DeliveryOrder(models.Model):
       the seller — administrative closure only, no financial effect).
     """
     STATUS_CHOICES = [
-        ('assigned', 'Assigned to Company'),
-        ('picked_up', 'Picked Up'),
-        ('delivered', 'Delivered'),
-        ('confirmed', 'Confirmed by Buyer'),
-        ('refused', 'Refused by Buyer'),
-        ('failed', 'Failed'),
-        ('cancelled', 'Cancelled'),
+        ('assigned', 'أُسند إلى الشركة'),
+        ('picked_up', 'استُلم من البائع'),
+        ('delivered', 'سُلِّم'),
+        ('confirmed', 'أكّده المشتري'),
+        ('refused', 'رفضه المشتري'),
+        ('failed', 'تعذّر'),
+        ('cancelled', 'ملغى'),
     ]
     DIRECTION_CHOICES = [
-        ('outbound', 'Outbound — seller to buyer'),
-        ('return', 'Return — buyer to seller'),
+        ('outbound', 'ذهاب: من البائع إلى المشتري'),
+        ('return', 'إرجاع: من المشتري إلى البائع'),
     ]
 
     reservation = models.ForeignKey(Reservation, on_delete=models.CASCADE, related_name='delivery_orders')
@@ -2191,12 +2197,12 @@ class DeliveryOrder(models.Model):
 class Representative(models.Model):
     """Representative assignment for selling items"""
     STATUS_CHOICES = [
-        ('pending', 'Pending'),
-        ('accepted', 'Accepted'),
-        ('rejected', 'Rejected'),
-        ('active', 'Active'),
-        ('completed', 'Completed'),
-        ('cancelled', 'Cancelled'),
+        ('pending', 'بانتظار الرد'),
+        ('accepted', 'مقبول'),
+        ('rejected', 'مرفوض'),
+        ('active', 'نشط'),
+        ('completed', 'مكتمل'),
+        ('cancelled', 'ملغى'),
     ]
 
     item = models.ForeignKey(Item, on_delete=models.CASCADE, related_name='representatives')
@@ -2245,32 +2251,36 @@ class Representative(models.Model):
 class Transaction(models.Model):
     """Financial transactions - ENHANCED"""
     TRANSACTION_TYPE_CHOICES = [
-        ('deposit', 'Deposit'),
-        ('payment', 'Payment'),
-        ('refund', 'Refund'),
-        ('commission', 'Commission'),
-        ('penalty', 'Penalty'),
-        ('withdrawal', 'Withdrawal'),
-        ('storage_fee', 'Storage Fee'),  # NEW
-        ('purchase', 'Purchase'),  # NEW
-        ('payout', 'Payout'),  # NEW
-        ('delivery_fee', 'Delivery Fee'),
+        ('deposit', 'عربون'),
+        ('payment', 'دفعة'),
+        ('refund', 'استرداد'),
+        ('commission', 'عمولة'),
+        ('penalty', 'غرامة'),
+        ('withdrawal', 'سحب'),
+        ('storage_fee', 'رسوم تخزين'),  # NEW
+        ('purchase', 'شراء'),  # NEW
+        ('payout', 'صرف'),  # NEW
+        ('delivery_fee', 'رسوم توصيل'),
         # تمويل تقسيط وصل من مموّل خارجي (كي كارد) ليدفع ثمن حجز بدل
         # المحفظة، ورسم ذلك التمويل الذي يحمله البائع. انظر
         # services/installments/ و InstallmentPlan بالأسفل.
-        ('installment', 'Installment Financing'),
-        ('installment_fee', 'Installment Fee'),
+        ('installment', 'تمويل بالتقسيط'),
+        ('installment_fee', 'رسوم التقسيط'),
         # The platform paying a seller the discount of a coupon it granted.
-        ('coupon_subsidy', 'Coupon Subsidy'),
+        ('coupon_subsidy', 'دعم كوبون'),
+        # «قيد تصحيح» كتبه موظف بسبب (core/money/corrections.py): الطريقة
+        # الوحيدة لتغيير رصيد باليد. نوعان لأن اسم النوع وحده يقول الاتجاه.
+        ('correction_in', 'تصحيح من الإدارة (إضافة)'),
+        ('correction_out', 'تصحيح من الإدارة (خصم)'),
     ]
 
     STATUS_CHOICES = [
-        ('pending', 'Pending'),
-        ('processing', 'Processing'),
-        ('completed', 'Completed'),
-        ('failed', 'Failed'),
-        ('refunded', 'Refunded'),
-        ('cancelled', 'Cancelled'),  # NEW
+        ('pending', 'معلّقة'),
+        ('processing', 'قيد المعالجة'),
+        ('completed', 'مكتملة'),
+        ('failed', 'فشلت'),
+        ('refunded', 'مُسترَدة'),
+        ('cancelled', 'ملغاة'),  # NEW
     ]
 
     user = models.ForeignKey(User, on_delete=models.CASCADE, related_name='transactions')
@@ -2368,11 +2378,11 @@ class Chat(models.Model):
 class Message(models.Model):
     """Chat messages"""
     MESSAGE_TYPE_CHOICES = [
-        ('user', 'User Message'),
-        ('image', 'Image'),
-        ('system', 'System Message'),
-        ('offer', 'Price Offer'),
-        ('counter_offer', 'Counter Offer'),
+        ('user', 'رسالة مستخدم'),
+        ('image', 'صورة'),
+        ('system', 'رسالة النظام'),
+        ('offer', 'عرض سعر'),
+        ('counter_offer', 'عرض مقابل'),
     ]
 
     chat = models.ForeignKey(Chat, on_delete=models.CASCADE, related_name='messages')
@@ -2391,12 +2401,12 @@ class Message(models.Model):
     offer_status = models.CharField(
         max_length=20,
         choices=[
-            ('pending', 'Pending'),
-            ('accepted', 'Accepted'),
-            ('rejected', 'Rejected'),
-            ('expired', 'Expired'),
+            ('pending', 'بانتظار الرد'),
+            ('accepted', 'مقبول'),
+            ('rejected', 'مرفوض'),
+            ('expired', 'منتهي'),
             # The seller answered with a counter-offer of their own.
-            ('countered', 'Countered'),
+            ('countered', 'رُدّ عليه بعرض مقابل'),
         ],
         null=True,
         blank=True
@@ -2437,9 +2447,9 @@ class Message(models.Model):
 class Rating(models.Model):
     """User ratings"""
     RATING_TYPE_CHOICES = [
-        ('buyer', 'As Buyer'),
-        ('seller', 'As Seller'),
-        ('representative', 'As Representative'),
+        ('buyer', 'كمشترٍ'),
+        ('seller', 'كبائع'),
+        ('representative', 'كمندوب'),
     ]
 
     rater = models.ForeignKey(User, on_delete=models.CASCADE, related_name='given_ratings')
@@ -2621,10 +2631,10 @@ class CouponCollection(models.Model):
 class LiveSession(models.Model):
     """Store owner's live video shopping broadcast (البث المباشر)."""
     STATUS_CHOICES = [
-        ('scheduled', 'Scheduled'),
-        ('live', 'Live'),
-        ('ended', 'Ended'),
-        ('cancelled', 'Cancelled'),
+        ('scheduled', 'مجدول'),
+        ('live', 'مباشر الآن'),
+        ('ended', 'انتهى'),
+        ('cancelled', 'ملغى'),
     ]
 
     store = models.ForeignKey(UserStore, on_delete=models.CASCADE, related_name='live_sessions')
@@ -2695,10 +2705,10 @@ class LiveSessionItem(models.Model):
     """A catalog Item queued/shown during a LiveSession, with its own
     live-only price/deposit snapshot (independent of any FixedPriceListing)."""
     STATUS_CHOICES = [
-        ('queued', 'Queued'),
-        ('now_showing', 'Now Showing'),
-        ('sold_out', 'Sold Out'),
-        ('skipped', 'Skipped'),
+        ('queued', 'في الانتظار'),
+        ('now_showing', 'يُعرض الآن'),
+        ('sold_out', 'نفد'),
+        ('skipped', 'تُخطّي'),
     ]
 
     session = models.ForeignKey(LiveSession, on_delete=models.CASCADE, related_name='items')
@@ -2829,15 +2839,15 @@ class Reel(models.Model):
     switching storage/CDN needs no migration — the S3 -> R2 move was exactly
     that: a new REELS_PUBLIC_BASE_URL, same keys. See video_url/thumbnail_url."""
     STATUS_CHOICES = [
-        ('pending_upload', 'Pending Upload'),
-        ('published', 'Published'),
-        ('failed', 'Failed'),
-        ('archived', 'Archived'),
+        ('pending_upload', 'بانتظار الرفع'),
+        ('published', 'منشور'),
+        ('failed', 'فشل الرفع'),
+        ('archived', 'مؤرشف'),
         # Owner asked for a permanent delete but the reel had been reported,
         # so the row survives as a tombstone (media purged from S3, keys
         # blanked) to keep Report.reported_reel — a CASCADE FK — intact.
         # See ReelViewSet.destroy(). Hidden from both the feed and my_reels.
-        ('deleted', 'Deleted'),
+        ('deleted', 'محذوف'),
     ]
 
     store = models.ForeignKey(UserStore, on_delete=models.CASCADE, related_name='reels')
@@ -3147,35 +3157,35 @@ def get_or_create_wallet(user):
 class Notification(models.Model):
     """Persisted notifications per user — retrieved on app login"""
     NOTIFICATION_TYPES = [
-        ('new_bid', 'New Bid'),
-        ('outbid', 'Outbid'),
-        ('auction_won', 'Auction Won'),
-        ('auction_ending_soon', 'Auction Ending Soon'),
-        ('auction_started', 'Auction Started'),
-        ('auto_bid_exhausted', 'Auto Bid Exhausted'),
-        ('reservation_created', 'Reservation Created'),
-        ('reservation_confirmed', 'Reservation Confirmed'),
-        ('reservation_completed', 'Reservation Completed'),
-        ('reservation_cancelled_by_seller', 'Reservation Cancelled by Seller'),
-        ('reservation_cancelled_by_buyer', 'Reservation Cancelled by Buyer'),
-        ('reservation_expiring', 'Reservation Expiring'),
-        ('payment_release_requested', 'Payment Release Requested'),
-        ('new_message', 'New Message'),
-        ('payment_successful', 'Payment Successful'),
-        ('payment_failed', 'Payment Failed'),
-        ('refund_processed', 'Refund Processed'),
-        ('dispute_created', 'Dispute Created'),
-        ('item_transfer', 'Item Transfer'),
-        ('representative_assigned', 'Representative Assigned'),
-        ('live_stream_started', 'Live Stream Started'),
-        ('live_item_reserved', 'Live Item Reserved'),
-        ('live_item_sold_out', 'Live Item Sold Out'),
-        ('report_submitted', 'Report Submitted'),
-        ('report_reviewed', 'Report Reviewed'),
-        ('reel_liked', 'Reel Liked'),
-        ('reel_comment', 'Reel Comment'),
-        ('reel_comment_reply', 'Reel Comment Reply'),
-        ('general', 'General'),
+        ('new_bid', 'مزايدة جديدة'),
+        ('outbid', 'تجاوزك مزايد آخر'),
+        ('auction_won', 'فوز بمزاد'),
+        ('auction_ending_soon', 'مزاد ينتهي قريباً'),
+        ('auction_started', 'بدء مزاد'),
+        ('auto_bid_exhausted', 'نفاد حد المزايدة التلقائية'),
+        ('reservation_created', 'حجز جديد'),
+        ('reservation_confirmed', 'تأكيد حجز'),
+        ('reservation_completed', 'اكتمال حجز'),
+        ('reservation_cancelled_by_seller', 'إلغاء حجز من البائع'),
+        ('reservation_cancelled_by_buyer', 'إلغاء حجز من المشتري'),
+        ('reservation_expiring', 'حجز يوشك أن ينتهي'),
+        ('payment_release_requested', 'طلب تحرير دفعة'),
+        ('new_message', 'رسالة جديدة'),
+        ('payment_successful', 'نجاح دفعة'),
+        ('payment_failed', 'فشل دفعة'),
+        ('refund_processed', 'إتمام استرداد'),
+        ('dispute_created', 'نزاع جديد'),
+        ('item_transfer', 'نقل منتج'),
+        ('representative_assigned', 'تعيين مندوب'),
+        ('live_stream_started', 'بدء بث مباشر'),
+        ('live_item_reserved', 'حجز منتج في البث'),
+        ('live_item_sold_out', 'نفاد منتج في البث'),
+        ('report_submitted', 'بلاغ جديد'),
+        ('report_reviewed', 'مراجعة بلاغ'),
+        ('reel_liked', 'إعجاب بريل'),
+        ('reel_comment', 'تعليق على ريل'),
+        ('reel_comment_reply', 'رد على تعليق ريل'),
+        ('general', 'عام'),
     ]
 
     user = models.ForeignKey(User, on_delete=models.CASCADE, related_name='notifications')
@@ -3196,16 +3206,18 @@ class Notification(models.Model):
 
 
 class DepositRequest(models.Model):
-    """User charges their balance from the app's Mastercard (simulated)."""
+    """A card top-up that reached the wallet. `amount` is what the wallet got;
+    the card paid `amount + fee`, the fee being the gateway's."""
     STATUS_CHOICES = [
-        ('pending', 'Pending'),
-        ('completed', 'Completed'),
-        ('failed', 'Failed'),
+        ('pending', 'معلّق'),
+        ('completed', 'مكتمل'),
+        ('failed', 'فشل'),
     ]
     user = models.ForeignKey(
         settings.AUTH_USER_MODEL, on_delete=models.CASCADE, related_name='deposits'
     )
     amount = models.DecimalField(max_digits=14, decimal_places=2)
+    fee = models.DecimalField(max_digits=14, decimal_places=2, default=0)
     status = models.CharField(max_length=20, choices=STATUS_CHOICES, default='pending')
     # Simulated card details (store ONLY last 4 in real life — never full PAN)
     card_last4 = models.CharField(max_length=4, blank=True)
@@ -3224,10 +3236,10 @@ class DepositRequest(models.Model):
 class WithdrawalRequest(models.Model):
     """User cashes out balance to their own Mastercard. Needs admin approval."""
     STATUS_CHOICES = [
-        ('pending', 'Pending Approval'),
-        ('approved', 'Approved / Paid'),
-        ('rejected', 'Rejected'),
-        ('cancelled', 'Cancelled by its owner'),
+        ('pending', 'بانتظار الموافقة'),
+        ('approved', 'وافقت الإدارة وحُوِّل'),
+        ('rejected', 'مرفوض'),
+        ('cancelled', 'ألغاه صاحبه'),
     ]
     user = models.ForeignKey(
         settings.AUTH_USER_MODEL, on_delete=models.CASCADE, related_name='withdrawals'
@@ -3247,6 +3259,20 @@ class WithdrawalRequest(models.Model):
     )
     created_at = models.DateTimeField(auto_now_add=True)
     reviewed_at = models.DateTimeField(null=True, blank=True)
+    # «قائمة تحويل اليوم» (core/money/transfers.py). In an open list the bank
+    # is paying it: its owner cannot cancel it and nobody decides it alone.
+    batch = models.ForeignKey(
+        'TransferBatch', on_delete=models.SET_NULL, null=True, blank=True,
+        related_name='withdrawals', verbose_name='قائمة التحويل',
+    )
+    # A large one needs two people once finance has two (money/transfers.py).
+    first_approved_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True, blank=True,
+        related_name='+', verbose_name='الموافقة الأولى',
+    )
+    first_approved_at = models.DateTimeField(null=True, blank=True)
+    # Why it was approved despite the «شحن ثم سحب» warning (money/risk.py).
+    risk_note = models.TextField('سبب الموافقة رغم التنبيه', blank=True)
 
     class Meta:
         verbose_name = 'طلب سحب'
@@ -3276,7 +3302,7 @@ class LegalDocument(models.Model):
     LANG_EN = 'en'
     LANG_CHOICES = [
         (LANG_AR, 'العربية'),
-        (LANG_EN, 'English'),
+        (LANG_EN, 'الإنجليزية'),
     ]
 
     doc_type = models.CharField('النوع', max_length=20, choices=DOC_TYPE_CHOICES)
@@ -3382,10 +3408,10 @@ class PaymentIntent(models.Model):
     STATE_FAILED = 'failed'
     STATE_CANCELLED = 'cancelled'
     STATE_CHOICES = [
-        (STATE_PENDING, 'Pending'),
-        (STATE_SUCCEEDED, 'Succeeded'),
-        (STATE_FAILED, 'Failed'),
-        (STATE_CANCELLED, 'Cancelled'),
+        (STATE_PENDING, 'بانتظار البوابة'),
+        (STATE_SUCCEEDED, 'نجحت'),
+        (STATE_FAILED, 'فشلت'),
+        (STATE_CANCELLED, 'ألغيت'),
     ]
 
     PURPOSE_WALLET_TOPUP = 'wallet_topup'
@@ -3402,7 +3428,11 @@ class PaymentIntent(models.Model):
         max_length=32, choices=PURPOSE_CHOICES, default=PURPOSE_WALLET_TOPUP
     )
 
+    # What the card is charged. The gateway keeps `fee` of it (fixed when the
+    # payment is opened, so a later change of rate never touches it), and the
+    # wallet gets the rest.
     amount = models.DecimalField(max_digits=14, decimal_places=2)
+    fee = models.DecimalField(max_digits=14, decimal_places=2, default=0)
     currency = models.CharField(max_length=8, default='IQD')
     description = models.CharField(max_length=255, blank=True)
 
@@ -3858,3 +3888,9 @@ class CampaignEvent(models.Model):
 # Monitoring's tables live beside their code (core/monitoring/models.py);
 # imported here so Django finds them as models of the core app.
 from .monitoring.models import DailyCounter, UserDailyActivity  # noqa: E402,F401
+# The same for the admin's «ما ينتظرك» claims (core/inbox/models.py) and the
+# staff's notes on a person (core/people/models.py).
+from .inbox.models import InboxClaim  # noqa: E402,F401
+from .people.models import StaffNote  # noqa: E402,F401
+# And the money pages' snapshots, corrections and transfer lists (core/money/models.py).
+from .money.models import MoneySnapshot, TransferBatch, WalletCorrection  # noqa: E402,F401

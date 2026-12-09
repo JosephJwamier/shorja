@@ -26,6 +26,11 @@ logger = logging.getLogger(__name__)
 CERTS_KEY = 'mon:certs'
 CERTS_TTL = 2 * 3600
 TICK_LOCK = 'mon:tick:lock'
+# ما وجده آخر فحص معطّلاً، لتعرضه صفحة البداية في اللوحة (core/inbox) بلا أن
+# تعيد الفحوص بنفسها. ثلاث دقائق: إن غاب المفتاح فالعامل لم يفحص منذ ثلاث
+# دقائق، وهذا وحده ما يجب أن تقوله الصفحة.
+LAST_PROBLEMS_KEY = 'mon:last_problems'
+LAST_PROBLEMS_TTL = 3 * 60
 
 
 def _cached_certificates(refresh):
@@ -69,6 +74,11 @@ def monitor_tick():
         # المتأخّرات كل ربع ساعة: لا تتغيّر في دقيقة، واستعلاماتها أثقل.
         if minute % 15 == 0:
             results += ops_results()
+        # المتأخّرات لا تُحفظ هنا: صفحة البداية تعرضها صفوفاً بنفسها.
+        cache.set(LAST_PROBLEMS_KEY, [
+            r for r in results
+            if r['status'] in (health.WARN, health.FAIL) and not r['key'].startswith('ops:')
+        ], LAST_PROBLEMS_TTL)
         alerts.announce(results)
         return health.overall(results)
     finally:

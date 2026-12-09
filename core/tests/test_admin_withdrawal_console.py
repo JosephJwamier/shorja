@@ -4,12 +4,14 @@ approve/reject service, covered in test_withdrawal_review.py). Also covers
 the Wallet anomaly filter/badge — the "alert on negative or unexpected
 balances" half of Phase 5.
 """
+from datetime import timedelta
 from decimal import Decimal
 
 import pytest
 from django.contrib.auth.models import Group
 from django.test import Client
 from django.urls import reverse
+from django.utils import timezone
 
 from core.models import User, Wallet, WithdrawalRequest, get_or_create_wallet
 
@@ -17,6 +19,9 @@ pytestmark = pytest.mark.django_db
 
 
 def make_user(username, **extra):
+    # An account of some months: a brand-new one raises the «شحن ثم سحب»
+    # warning (core/money/risk.py), whose own tests are in test_admin_money.py.
+    extra.setdefault('date_joined', timezone.now() - timedelta(days=90))
     return User.objects.create_user(username=username, password='pass12345', **extra)
 
 

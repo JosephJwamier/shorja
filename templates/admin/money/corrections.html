@@ -1,0 +1,82 @@
+{% extends 'admin/base.html' %}
+{% load admin_money %}
+
+{% comment %}
+قيود التصحيح (core/money/corrections.py): الطريقة الوحيدة لتغيير رصيد باليد.
+{% endcomment %}
+
+{% block title %}قيود التصحيح | {{ site_title }}{% endblock %}
+{% block extrahead %}{{ block.super }}{% include 'admin/people/_style.html' %}{% endblock %}
+{% block branding %}{% include "unfold/helpers/site_branding.html" %}{% endblock %}
+
+{% block content %}
+{% with card="pp-card border border-base-200 dark:border-base-700 bg-white dark:bg-base-800 p-5" sub="text-xs text-font-subtle-light dark:text-font-subtle-dark" %}
+<div class="flex flex-col gap-6">
+
+  {% if can_write %}
+  <div class="{{ card }}">
+    <h1 class="text-lg font-semibold">قيد تصحيح جديد</h1>
+    <p class="{{ sub }} mt-1 mb-4">الرصيد لا يُعدَّل من أي شاشة. القيد يظهر للزبون في حركة أمواله باسم «تصحيح من الإدارة»، وفي السجل باسمك، وفي تسوية اليوم. ما فوق {{ limit|iqd }} د.ع ينتظر موافقة المدير.</p>
+    <form method="post" class="grid grid-cols-1 lg:grid-cols-2 gap-3">
+      {% csrf_token %}<input type="hidden" name="do" value="write">
+      <label class="text-sm">صاحب المحفظة (رقم الهاتف أو اسم المستخدم)
+        <input class="pp-input" name="person" required value="{% if prefill %}{{ prefill.pk }}{% endif %}" dir="ltr">
+        {% if prefill %}<span class="{{ sub }}">{{ prefill.get_full_name|default:prefill.username }} — رصيده {{ prefill.wallet.balance|iqd }} د.ع</span>{% endif %}
+      </label>
+      <label class="text-sm">المبلغ (د.ع)<input class="pp-input pp-num" name="amount" inputmode="decimal" dir="ltr" required></label>
+      <fieldset class="text-sm"><legend class="mb-1">الاتجاه</legend>
+        {% for value, label in directions %}<label class="me-4"><input type="radio" name="direction" value="{{ value }}" required> {{ label }}</label>{% endfor %}
+      </fieldset>
+      <fieldset class="text-sm"><legend class="mb-1">من أين يأتي المال أو إلى أين يذهب</legend>
+        {% for value, label in sources %}<label class="block"><input type="radio" name="source" value="{{ value }}" required> {{ label }}</label>{% endfor %}
+      </fieldset>
+      <label class="text-sm lg:col-span-2">السبب (إلزامي، يراه الفريق لا الزبون)
+        <textarea class="pp-input" name="reason" rows="2" maxlength="500" required placeholder="مثال: تعويض عن تأخير طلب 112 بقرار المدير"></textarea>
+      </label>
+      <div><button class="pp-btn pp-primary" onclick="return confirm('تنفيذ القيد؟ سيتحرّك المال الآن إن كان ضمن حدّك.')">اكتب القيد</button></div>
+    </form>
+  </div>
+  {% endif %}
+
+  <div class="{{ card }}">
+    <h2 class="text-sm font-semibold mb-3">تنتظر المدير ({{ pending|length }})</h2>
+    {% if pending %}
+    <table class="pp-table">
+      <tr><th>#</th><th>القيد</th><th>المصدر</th><th>السبب</th><th>كتبه</th><th>منذ</th><th></th></tr>
+      {% for e in pending %}
+      <tr id="c{{ e.pk }}">
+        <td>{{ e.pk }}</td><td><a class="text-primary-600" href="{% url 'admin-person' e.user_id %}">{{ e }}</a></td>
+        <td>{{ e.get_source_display }}</td><td>{{ e.reason }}</td><td>{{ e.created_by|default:"—" }}</td><td>{{ e.created_at|timesince }}</td>
+        <td>
+          {% if can_decide %}
+          <form method="post" class="flex gap-2 flex-wrap">{% csrf_token %}<input type="hidden" name="entry" value="{{ e.pk }}">
+            <input class="pp-input" name="note" placeholder="ملاحظة (إلزامية عند الرفض)" style="min-width:180px">
+            <button class="pp-btn pp-primary" name="do" value="apply" onclick="return confirm('تنفيذ القيد وتحريك المال؟')">نفّذ</button>
+            <button class="pp-btn pp-danger" name="do" value="reject">ارفض</button>
+          </form>
+          {% else %}<span class="{{ sub }}">بانتظار المدير</span>{% endif %}
+        </td>
+      </tr>
+      {% endfor %}
+    </table>
+    {% else %}<p class="{{ sub }}">لا شيء.</p>{% endif %}
+  </div>
+
+  <div class="{{ card }}">
+    <h2 class="text-sm font-semibold mb-3">آخر القيود</h2>
+    {% if recent %}
+    <table class="pp-table">
+      <tr><th>#</th><th>القيد</th><th>الحالة</th><th>المصدر</th><th>السبب</th><th>كتبه</th><th>قرّره</th><th>متى</th></tr>
+      {% for e in recent %}
+      <tr><td>{{ e.pk }}</td><td><a class="text-primary-600" href="{% url 'admin-person' e.user_id %}">{{ e }}</a></td>
+        <td>{% if e.status == 'applied' %}<span class="pp-chip pp-chip-green">{{ e.get_status_display }}</span>{% else %}<span class="pp-chip pp-chip-red">{{ e.get_status_display }}</span>{% endif %}</td>
+        <td>{{ e.get_source_display }}</td><td>{{ e.reason }}{% if e.decision_note %}<div class="{{ sub }}">{{ e.decision_note }}</div>{% endif %}</td>
+        <td>{{ e.created_by|default:"—" }}</td><td>{{ e.decided_by|default:"—" }}</td><td>{{ e.decided_at|date:"Y-m-d H:i" }}</td></tr>
+      {% endfor %}
+    </table>
+    {% else %}<p class="{{ sub }}">لا قيود بعد.</p>{% endif %}
+  </div>
+
+</div>
+{% endwith %}
+{% endblock %}

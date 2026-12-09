@@ -1,0 +1,152 @@
+{% extends 'admin/base.html' %}
+{% load admin_money %}
+
+{% comment %}
+التسوية اليومية (core/money/views.day_view). ما يجب أن يكون في الحساب، وحركة
+اليوم، وفحص الدفاتر بين لقطتين، والمطابقة مع رصيد البنك الذي يكتبه الموظف.
+{% endcomment %}
+
+{% block title %}التسوية اليومية | {{ site_title }}{% endblock %}
+{% block extrahead %}{{ block.super }}{% include 'admin/people/_style.html' %}{% endblock %}
+{% block branding %}{% include "unfold/helpers/site_branding.html" %}{% endblock %}
+
+{% block content %}
+{% with card="pp-card border border-base-200 dark:border-base-700 bg-white dark:bg-base-800 p-5" sub="text-xs text-font-subtle-light dark:text-font-subtle-dark" %}
+<div class="flex flex-col gap-6">
+
+  <div class="{{ card }} flex items-center justify-between gap-4 flex-wrap">
+    <div>
+      <h1 class="text-lg font-semibold">التسوية اليومية — {{ day|date:"Y-m-d" }}{% if is_today %} (اليوم){% endif %}</h1>
+      <p class="{{ sub }} mt-1">هل المال الذي في الحساب يطابق ما في النظام؟ الأرقام بالدينار العراقي.</p>
+    </div>
+    <div class="flex gap-2">
+      <a class="pp-btn pp-plain" href="?day={{ prev_day|date:'Y-m-d' }}">→ اليوم السابق</a>
+      {% if next_day %}<a class="pp-btn pp-plain" href="?day={{ next_day|date:'Y-m-d' }}">اليوم التالي ←</a>{% endif %}
+      {% if not is_today %}<a class="pp-btn pp-plain" href="?">اليوم</a>{% endif %}
+      <a class="pp-btn pp-plain" href="{% url 'admin-money-month' %}?month={{ day|date:'Y-m' }}">تقرير الشهر</a>
+    </div>
+  </div>
+
+  {% if anomalies %}
+  <div class="{{ card }}" style="border-color:#AC3A31">
+    <span class="pp-red">⚠ {{ anomalies }} محفظة برصيد غير طبيعي</span> (رصيد سالب أو محجوز أكبر من الرصيد):
+    خطأ برمجي أو تعديل مباشر في قاعدة البيانات.
+    <a class="text-primary-600" href="{% url 'admin:core_wallet_changelist' %}?anomaly=negative">افتحها ←</a>
+  </div>
+  {% endif %}
+
+  <div class="grid grid-cols-1 lg:grid-cols-2 gap-6">
+    {# ---------------------------------------------------- the position #}
+    <div class="{{ card }}">
+      <h2 class="text-sm font-semibold mb-1">ما يجب أن يكون في الحساب</h2>
+      <p class="{{ sub }} mb-3">{% if is_today %}الآن{% elif as_of %}لقطة آخر اليوم، {{ as_of|date:"Y-m-d H:i" }}{% endif %}</p>
+      {% if pos %}
+      <table class="pp-table">
+        <tr><td>أرصدة المحافظ (الناس وشركات التوصيل)</td><td class="pp-num">{{ pos.wallets|iqd }}</td></tr>
+        <tr><td>حساب المنصة (عمولاتها، ناقص ما دفعته للكوبونات)</td><td class="pp-num">{{ pos.platform|iqd }}</td></tr>
+        <tr><td>المحجوز في الضمان
+          {% if pos.escrow_parts %}<div class="{{ sub }}">طلبات {{ pos.escrow_parts.orders|iqd }} · جملة {{ pos.escrow_parts.wholesale|iqd }} · عرابين مزادات {{ pos.escrow_parts.auctions|iqd }}</div>{% endif %}
+        </td><td class="pp-num">{{ pos.escrow|iqd }}</td></tr>
+        <tr><td>ناقص: نقد عند شركات التوصيل لم يُسلَّم بعد</td><td class="pp-num">−{{ pos.courier_cash|iqd }}</td></tr>
+        <tr><td class="font-semibold">المجموع</td><td class="pp-num font-semibold">{{ pos.expected|iqd }}</td></tr>
+      </table>
+      {% else %}
+      <p class="{{ sub }}">لا لقطة لآخر هذا اليوم: المهمّة الليلية لم تكن تعمل بعد.</p>
+      {% endif %}
+    </div>
+
+    {# ------------------------------------------------------ the flows #}
+    <div class="{{ card }}">
+      <h2 class="text-sm font-semibold mb-3">حركة {% if is_today %}اليوم حتى الآن{% else %}اليوم{% endif %}</h2>
+      <table class="pp-table">
+        <tr><th>داخل</th><th>العدد</th><th>المبلغ</th></tr>
+        {% for r in flows.in %}<tr><td>{{ r.title }}{% if r.note %}<div class="{{ sub }}">{{ r.note }}</div>{% endif %}</td><td class="pp-num">{{ r.count }}</td><td class="pp-num">{{ r.amount|iqd }}</td></tr>{% endfor %}
+        <tr><th>خارج</th><th></th><th></th></tr>
+        {% for r in flows.out %}<tr><td>{{ r.title }}</td><td class="pp-num">{{ r.count }}</td><td class="pp-num">{{ r.amount|iqd }}</td></tr>{% endfor %}
+        <tr><td class="font-semibold">الصافي</td><td></td><td class="pp-num font-semibold">{{ flows.net|iqd }}</td></tr>
+      </table>
+      <div class="mt-3 text-sm">
+        <div>كسبت المنصة: عمولات {{ flows.earned.commission|iqd }}، ورسوم تقسيط {{ flows.earned.installment_fee|iqd }}، ودفعت كوبونات {{ flows.earned.coupons|iqd }}. الصافي <b class="pp-num">{{ flows.earned.net|iqd }}</b>.</div>
+        {% if flows.bank_only.reversed_count %}
+        <div class="pp-red mt-2">أعادت البوابة {{ flows.bank_only.reversed_count }} دفعة ({{ flows.bank_only.reversed_amount|iqd }}) بعد أن صارت رصيداً: البنك نقص والمحافظ لم تنقص. صحّحها بقيد تصحيح.</div>
+        {% endif %}
+      </div>
+    </div>
+  </div>
+
+  {# ----------------------------------------------------- continuity #}
+  <div class="{{ card }}">
+    <h2 class="text-sm font-semibold mb-1">فحص الدفاتر</h2>
+    <p class="{{ sub }} mb-3">كل حركة داخل النظام تنقل المال بين البنود ولا تغيّر مجموعها؛ لا يغيّره إلا الداخل والخارج. فمجموع آخر البارحة + صافي اليوم يجب أن يساوي مجموع {% if continuity.live %}الآن{% else %}آخر اليوم{% endif %}.</p>
+    {% if continuity %}
+    <div class="grid grid-cols-2 lg:grid-cols-5 gap-3 text-sm pp-money">
+      <dl><dt>آخر البارحة</dt><dd class="pp-num">{{ continuity.opening|iqd }}</dd></dl>
+      <dl><dt>+ صافي الحركة</dt><dd class="pp-num">{{ continuity.net|iqd }}</dd></dl>
+      <dl><dt>= يجب أن يكون</dt><dd class="pp-num">{{ continuity.should|iqd }}</dd></dl>
+      <dl><dt>{% if continuity.live %}الآن{% else %}آخر اليوم{% endif %}</dt><dd class="pp-num">{{ continuity.closing|iqd }}</dd></dl>
+      <dl><dt>الفرق</dt><dd class="pp-num {% if continuity.ok %}pp-green{% else %}pp-red{% endif %}">{{ continuity.drift|iqd }}</dd></dl>
+    </div>
+    {% if continuity.ok %}<p class="pp-green text-sm">✓ الدفاتر متّسقة: لم يتحرّك مال بلا أثر.</p>
+    {% else %}<p class="pp-red text-sm">مالٌ تحرّك بلا أثر في الحركات: خطأ برمجي، أو تعديل مباشر في قاعدة البيانات، أو رسوم تقسيط قُيّدت يوم التحرير لا يوم التمويل. راجع قيود اليوم وسجل «من فعل ماذا».</p>{% endif %}
+    {% else %}
+    <p class="{{ sub }}">يبدأ الفحص من أول ليلة تأخذ فيها المهمّة الليلية لقطة (00:05 كل ليلة).</p>
+    {% endif %}
+  </div>
+
+  {# ---------------------------------------------------- bank checks #}
+  <div class="{{ card }}">
+    <h2 class="text-sm font-semibold mb-1">المطابقة مع البنك</h2>
+    <p class="{{ sub }} mb-3">اكتب رصيد حساب المنصة كما يظهر الآن في البنك أو البوابة، فيُقارن بما يجب أن يكون في اللحظة نفسها. أي فرق يبقى بالأحمر في «ما ينتظرك» حتى يُكتب تفسيره.</p>
+    {% if is_today and can_enter %}
+    <form method="post" class="flex gap-2 items-end flex-wrap mb-4">
+      {% csrf_token %}<input type="hidden" name="do" value="bank"><input type="hidden" name="day" value="{{ day|date:'Y-m-d' }}">
+      <label class="text-sm">الرصيد الفعلي (د.ع)<input class="pp-input pp-num" name="actual" inputmode="decimal" dir="ltr" required style="min-width:220px"></label>
+      <button class="pp-btn pp-primary">قارن</button>
+    </form>
+    {% endif %}
+    {% if checks %}
+    <table class="pp-table">
+      <tr><th>الوقت</th><th>من</th><th>الفعلي</th><th>المتوقّع</th><th>الفرق</th><th>التفسير</th></tr>
+      {% for c in checks %}
+      <tr>
+        <td>{{ c.taken_at|date:"H:i" }}</td><td>{{ c.entered_by|default:"—" }}</td>
+        <td class="pp-num">{{ c.actual|iqd }}</td><td class="pp-num">{{ c.expected|iqd }}</td>
+        <td class="pp-num {% if c.open_difference %}pp-red{% elif c.explanation %}{% else %}pp-green{% endif %}">{{ c.difference|iqd }}</td>
+        <td>
+          {% if c.explanation %}{{ c.explanation }}<div class="{{ sub }}">{{ c.explained_by }} · {{ c.explained_at|date:"Y-m-d H:i" }}</div>
+          {% elif c.open_difference and can_enter %}
+          <form method="post" class="flex gap-2">{% csrf_token %}
+            <input type="hidden" name="do" value="explain"><input type="hidden" name="snapshot" value="{{ c.pk }}"><input type="hidden" name="day" value="{{ day|date:'Y-m-d' }}">
+            <input class="pp-input" name="explanation" placeholder="ما سبب الفرق؟" required>
+            <button class="pp-btn pp-plain">احفظ</button>
+          </form>
+          {% elif c.open_difference %}<span class="pp-red">بلا تفسير</span>{% else %}<span class="pp-green">مطابق</span>{% endif %}
+        </td>
+      </tr>
+      {% endfor %}
+    </table>
+    {% else %}<p class="{{ sub }}">لا مطابقة مع البنك في هذا اليوم.</p>{% endif %}
+    {% if open_elsewhere %}
+    <div class="mt-3 text-sm"><span class="pp-red">فروق بلا تفسير في أيام أخرى:</span>
+      {% for s in open_elsewhere %}<a class="pp-chip pp-chip-red" href="?day={{ s.day|date:'Y-m-d' }}">{{ s.day|date:"Y-m-d" }} · {{ s.difference|iqd }}</a> {% endfor %}
+    </div>
+    {% endif %}
+  </div>
+
+  {# ---------------------------------------------------- corrections #}
+  <div class="{{ card }}">
+    <div class="flex justify-between items-center mb-3">
+      <h2 class="text-sm font-semibold">قيود التصحيح المنفَّذة هذا اليوم</h2>
+      <a class="text-primary-600 text-sm" href="{% url 'admin-money-corrections' %}">كل القيود ←</a>
+    </div>
+    {% if corrections %}
+    <table class="pp-table">
+      <tr><th>الوقت</th><th>القيد</th><th>المصدر</th><th>السبب</th><th>كتبه</th></tr>
+      {% for c in corrections %}<tr><td>{{ c.decided_at|date:"H:i" }}</td><td>{{ c }}</td><td>{{ c.get_source_display }}</td><td>{{ c.reason }}</td><td>{{ c.created_by|default:"—" }}</td></tr>{% endfor %}
+    </table>
+    {% else %}<p class="{{ sub }}">لا قيود.</p>{% endif %}
+  </div>
+
+</div>
+{% endwith %}
+{% endblock %}
