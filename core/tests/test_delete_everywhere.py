@@ -183,17 +183,26 @@ def test_rating_can_be_deleted_by_rater(client):
 
 # ---- StoreCoupon ----
 
-def test_store_coupon_delete_soft_deletes_instead_of_hard_deleting(client):
-    owner = make_user('coupon_owner')
+def test_store_coupon_delete_stops_a_collected_coupon_and_removes_an_unused_one(client):
+    """A coupon customers collected is stopped, not deleted (a delete would
+    CASCADE their copies away). One nobody collected is really deleted, so
+    its code is free again (coupons report, 2026-12-09)."""
+    from core.models import CouponCollection
+    owner, buyer = make_user('coupon_owner'), make_user('coupon_buyer')
     store = UserStore.objects.create(user=owner, name='Coupon Store')
-    coupon = StoreCoupon.objects.create(store=store, code='SAVE10', amount=Decimal('10.00'))
+    held = StoreCoupon.objects.create(store=store, code='SAVE10', amount=Decimal('10.00'))
+    CouponCollection.objects.create(coupon=held, user=buyer)
+    unused = StoreCoupon.objects.create(store=store, code='SAVE20', amount=Decimal('20.00'))
     client.force_authenticate(user=owner)
 
-    response = client.delete(f'/api/stores/{store.id}/coupons/{coupon.id}/')
-
+    response = client.delete(f'/api/stores/{store.id}/coupons/{held.id}/')
     assert response.status_code == status.HTTP_200_OK
-    coupon.refresh_from_db()  # would raise DoesNotExist if hard-deleted
-    assert coupon.is_active is False
+    held.refresh_from_db()  # would raise DoesNotExist if hard-deleted
+    assert held.is_active is False and held.collections.count() == 1
+
+    response = client.delete(f'/api/stores/{store.id}/coupons/{unused.id}/')
+    assert response.status_code == status.HTTP_200_OK
+    assert not StoreCoupon.objects.filter(pk=unused.pk).exists()
 
 
 # ---- Notification ----

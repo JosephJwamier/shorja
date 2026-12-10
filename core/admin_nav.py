@@ -113,6 +113,10 @@ def sections():
             _table('المستخدمون', 'person', 'core.user'),
             _table('المتاجر', 'storefront', 'core.userstore'),
             _table('شارات المتاجر', 'workspace_premium', 'core.storebadge'),
+            # Beside the stores: finance decides a coupon's money, content stops
+            # one, and neither should open the other's section for it.
+            _table('كوبونات المتاجر', 'confirmation_number', 'core.storecoupon'),
+            _table('الكوبونات المُجمَّعة', 'redeem', 'core.couponcollection'),
             _table('المندوبون', 'badge', 'core.representative'),
             _table('البلاغات', 'flag', 'core.report'),
             _table('الحظر بين المستخدمين', 'block', 'core.userblock'),
@@ -131,8 +135,6 @@ def sections():
             _table('الريلز', 'movie', 'core.reel'),
             _table('تعليقات الريلز', 'comment', 'core.reelcomment'),
             _table('الكتيّبات والباركود', 'qr_code_2', 'core.campaign'),
-            _table('كوبونات المتاجر', 'confirmation_number', 'core.storecoupon'),
-            _table('الكوبونات المُجمَّعة', 'redeem', 'core.couponcollection'),
         ]),
         ('التقارير', [
             # Both include the platform's income: for whoever may open the

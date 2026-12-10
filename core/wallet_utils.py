@@ -171,11 +171,13 @@ def cancel_pending_commission(reservation):
 
 def release_promotions(reservation):
     """An order that did not happen gives its coupon and its accepted offer
-    back: both are one-to-one, so a dead order would hold them forever."""
-    if reservation.applied_coupon_id or reservation.applied_offer_id:
+    back: both are one-to-one, so a dead order would hold them forever. The
+    platform's promise on it goes with the coupon."""
+    if reservation.applied_coupon_id or reservation.applied_offer_id or reservation.platform_subsidy:
         reservation.applied_coupon = None
         reservation.applied_offer = None
-        reservation.save(update_fields=['applied_coupon', 'applied_offer'])
+        reservation.platform_subsidy = Decimal('0.00')
+        reservation.save(update_fields=['applied_coupon', 'applied_offer', 'platform_subsidy'])
 
 
 def delivery_fee_in_pot(reservation):
@@ -250,11 +252,11 @@ def park_if_unlisted(item):
 
 
 def coupon_subsidy_due(reservation):
-    """What the platform owes the seller for a coupon it granted on this sale."""
-    collection = reservation.applied_coupon
-    if collection is None or not collection.coupon.platform_funded:
-        return Decimal('0.00')
-    return min(reservation.coupon_discount or Decimal('0.00'), collection.coupon.amount)
+    """What the platform owes the seller for a coupon it granted on this sale:
+    the amount fixed on the order when it was booked. Read from the coupon,
+    a staff member lowering it or ending the promotion (or deleting it) cut
+    what sellers were promised on orders already booked."""
+    return reservation.platform_subsidy or Decimal('0.00')
 
 
 def pay_coupon_subsidy(reservation, scale=Decimal('1')):
@@ -651,7 +653,11 @@ def release_reservation_payment(reservation, amount=None):
                 reservation=reservation
             )
     else:
-        # No representative — full charged amount goes to seller
+        # No representative's cut — full charged amount goes to seller. A
+        # representative whose own coupon took their whole commission has
+        # nothing pending to close, but an old row would wait forever.
+        if reservation.representative_id:
+            cancel_pending_commission(reservation)
         credit_earnings(
             user=reservation.item.owner,
             amount=charged,

@@ -671,6 +671,27 @@ class ItemListSerializer(serializers.ModelSerializer):
         return 'IQD'
 
 
+def largest_order(attrs, instance):
+    """The most one order could take once `attrs` are saved. One order is one
+    combination, so with options it is the fullest variant's stock."""
+    if attrs.get('variants'):
+        return max(int(v.get('quantity') or 0) for v in attrs['variants'])
+    if 'quantity' in attrs and not (instance is not None and instance.options
+                                    and 'options' not in attrs):
+        return attrs['quantity']
+    if instance is None:
+        return 1
+    from django.db.models import Max
+    return instance.variants.filter(is_active=True).aggregate(m=Max('quantity'))['m'] or 0
+
+
+def check_min_order(minimum, largest):
+    """The seller's minimum order may not ask for more than one order can get."""
+    if minimum > max(largest, 1):
+        raise serializers.ValidationError(
+            {'min_order_quantity': f'أقل كمية للطلب أكبر من المتوفّر ({largest})'})
+
+
 class ItemSerializer(serializers.ModelSerializer):
     """Item serializer - ENHANCED with location tracking"""
     owner = UserSerializer(read_only=True)
@@ -704,7 +725,7 @@ class ItemSerializer(serializers.ModelSerializer):
         model = Item
         fields = [
             'id', 'owner', 'current_holder', 'title', 'name_ar', 'description',
-            'category', 'category_id', 'condition', 'quantity', 'status',
+            'category', 'category_id', 'condition', 'quantity', 'min_order_quantity', 'status',
             'options', 'variants',
             'ships_from_abroad', 'origin_country', 'abroad_min_days', 'abroad_max_days',
             'abroad_receiving_location_id', 'abroad_receiving_location', 'abroad',
@@ -739,6 +760,12 @@ class ItemSerializer(serializers.ModelSerializer):
                     {'variants': 'منتج بخيارات يحتاج متغيّراً واحداً على الأقل'})
             attrs['options'] = validate_options_and_variants(options, variants or [])
             attrs['variants'] = variants or []
+        # Only a new minimum is checked against the stock: an untouched one
+        # may sit above what is left after sales (Item.order_floor).
+        minimum = attrs.get('min_order_quantity')
+        if minimum is not None and (self.instance is None
+                                    or minimum != self.instance.min_order_quantity):
+            check_min_order(minimum, largest_order(attrs, self.instance))
         owner = self.instance.owner if self.instance is not None else None
         return validate_abroad_terms(attrs, self.instance, owner)
 
@@ -860,6 +887,7 @@ class ItemCreateSerializer(serializers.ModelSerializer):
     class Meta:
         model = Item
         fields = ['title', 'description', 'category', 'condition', 'quantity',
+                  'min_order_quantity',
                   'package_size', 'warranty_days', 'current_location_id',
                   'options', 'variants',
                   'ships_from_abroad', 'origin_country', 'abroad_min_days',
@@ -875,6 +903,7 @@ class ItemCreateSerializer(serializers.ModelSerializer):
             raise serializers.ValidationError(
                 {'variants': 'منتج بخيارات يحتاج متغيّراً واحداً على الأقل'})
         attrs['options'] = validate_options_and_variants(options, variants)
+        check_min_order(attrs.get('min_order_quantity', 1), largest_order(attrs, None))
         request = self.context.get('request')
         return validate_abroad_terms(attrs, None, getattr(request, 'user', None))
 
@@ -1240,6 +1269,7 @@ class ReservationSerializer(serializers.ModelSerializer):
     can_approve = serializers.SerializerMethodField()
     payment_status = serializers.SerializerMethodField()
     coupon_code = serializers.SerializerMethodField()
+    coupon_paid_by = serializers.SerializerMethodField()
     is_negotiated_price = serializers.SerializerMethodField()
     live_session = serializers.PrimaryKeyRelatedField(read_only=True)
     live_session_item = serializers.PrimaryKeyRelatedField(read_only=True)
@@ -1273,7 +1303,8 @@ class ReservationSerializer(serializers.ModelSerializer):
             'is_transfer_resale', 'related_transfer', 'original_owner_commission',
             'delivery_location', 'delivery_fee', 'warranty_days',
             'platform_commission_percent', 'platform_commission_amount', 'seller_net',
-            'coupon_discount', 'coupon_code', 'is_negotiated_price',
+            'coupon_discount', 'coupon_code', 'platform_subsidy', 'coupon_paid_by',
+            'is_negotiated_price',
             'live_session', 'live_session_item', 'auction', 'proof_screenshot',
             'time_remaining', 'has_dispute', 'dispute_status',
             'can_cancel', 'can_approve', 'payment_status',
@@ -1291,7 +1322,7 @@ class ReservationSerializer(serializers.ModelSerializer):
             'representative_assignment', 'commission_amount',
             'commission_paid', 'commission_paid_at',
             'is_transfer_resale', 'original_owner_commission',
-            'coupon_discount', 'delivery_fee', 'warranty_days',
+            'coupon_discount', 'platform_subsidy', 'delivery_fee', 'warranty_days',
             'platform_commission_percent', 'platform_commission_amount', 'seller_net',
         ]
 
@@ -1364,7 +1395,24 @@ class ReservationSerializer(serializers.ModelSerializer):
         net = obj.total_price - obj.platform_commission_amount
         if obj.representative_id and obj.commission_amount:
             net -= obj.commission_amount
+        # The platform pays its own coupon's discount to the seller at
+        # release (wallet_utils.pay_coupon_subsidy): it is the seller's too.
+        net += obj.platform_subsidy or Decimal('0')
         return str(max(net, Decimal('0')).quantize(Decimal('0.01')))
+
+    def get_coupon_paid_by(self, obj):
+        """Whose money the coupon's discount is, for the order card:
+        'platform', 'representative' (a coupon from their own store, out of
+        their commission) or 'seller'. None without a coupon."""
+        if not obj.coupon_discount:
+            return None
+        if obj.platform_subsidy:
+            return 'platform'
+        collection = obj.applied_coupon
+        if (obj.representative_id and collection is not None
+                and collection.coupon.store.user_id == obj.representative_id):
+            return 'representative'
+        return 'seller'
 
     def get_coupon_code(self, obj):
         if obj.applied_coupon_id:
@@ -3169,6 +3217,9 @@ class StoreCouponSerializer(serializers.ModelSerializer):
     remaining = serializers.SerializerMethodField()
     collect_blocker = serializers.SerializerMethodField()
     max_uses = serializers.IntegerField(required=False, allow_null=True, min_value=1)
+    # The most of a line this coupon takes off, in percent: the app computes
+    # the discount it shows with the server's own cap (views.coupon_discount_for).
+    max_discount_percent = serializers.SerializerMethodField()
 
     class Meta:
         model = StoreCoupon
@@ -3176,7 +3227,7 @@ class StoreCouponSerializer(serializers.ModelSerializer):
             'id', 'store', 'store_name', 'code', 'amount', 'min_order_amount',
             'description', 'is_active', 'expires_at', 'created_at',
             'is_collected', 'max_uses', 'remaining', 'platform_funded',
-            'collect_blocker',
+            'collect_blocker', 'max_discount_percent',
         ]
         # platform_funded is the platform's grant, never the store's to set.
         read_only_fields = ['store', 'created_at', 'platform_funded']
@@ -3184,21 +3235,71 @@ class StoreCouponSerializer(serializers.ModelSerializer):
     def get_remaining(self, obj):
         return obj.remaining()
 
+    def get_max_discount_percent(self, obj):
+        from django.conf import settings
+        return 100 if obj.platform_funded else settings.COUPON_MAX_PERCENT
+
     def get_collect_blocker(self, obj):
-        """Why the viewer cannot collect it, before they tap: 'phone_unverified',
-        'exhausted', or None (they can, or already have). The same rules as
-        StoreViewSet.collect_coupon."""
+        """Why the viewer cannot collect it, before they tap, or None (they
+        can, or already have). The same rules as services.coupons.collect."""
+        from django.utils import timezone
+        from .services.coupons import PLATFORM_COUPON_ACCOUNT_AGE
+
         request = self.context.get('request')
         user = getattr(request, 'user', None)
         if user is None or not user.is_authenticated or self.get_is_collected(obj):
             return None
+        if obj.store.user_id == user.id:
+            return 'own_coupon'
         if not user.phone_verified:
             return 'phone_unverified'
+        if obj.platform_funded and user.date_joined > timezone.now() - PLATFORM_COUPON_ACCOUNT_AGE:
+            return 'account_too_new'
         if user.phone and obj.collections.filter(phone=user.phone).exists():
             return 'taken_by_number'
         if obj.remaining() == 0:
             return 'exhausted'
         return None
+
+    def validate_amount(self, value):
+        if value is None or value <= 0:
+            raise serializers.ValidationError('قيمة الخصم أكبر من صفر')
+        return value
+
+    def validate_expires_at(self, value):
+        from django.utils import timezone
+        # The date it already has is not a new choice: editing an ended
+        # coupon's description resends it, and must not be refused for it.
+        if self.instance is not None and value == self.instance.expires_at:
+            return value
+        if value is not None and value <= timezone.now():
+            raise serializers.ValidationError('تاريخ الانتهاء في الماضي')
+        return value
+
+    def validate(self, attrs):
+        """Once customers hold a coupon, it may only change in their favour:
+        what they collected is what they were promised. To end it, stop it
+        (they are told)."""
+        coupon = self.instance
+        if coupon is not None and coupon.stopped_by_staff and attrs.get('is_active'):
+            raise serializers.ValidationError(
+                {'is_active': 'أوقفته الشورجة — لا يُعاد تشغيله إلا من الإدارة'})
+        if coupon is None or not coupon.collections.exists():
+            return attrs
+        errors = {}
+        if 'code' in attrs and attrs['code'] != coupon.code:
+            errors['code'] = 'جمعه زبائن بهذا الكود — لا يتغيّر'
+        if 'amount' in attrs and attrs['amount'] < coupon.amount:
+            errors['amount'] = 'جمعه زبائن — ارفع قيمته إن شئت، ولا تخفّضها'
+        if 'min_order_amount' in attrs and attrs['min_order_amount'] > coupon.min_order_amount:
+            errors['min_order_amount'] = 'جمعه زبائن — اخفض الحد الأدنى إن شئت، ولا ترفعه'
+        if 'expires_at' in attrs:
+            new, old = attrs['expires_at'], coupon.expires_at
+            if new is not None and (old is None or new < old):
+                errors['expires_at'] = 'جمعه زبائن — مدّد مدته إن شئت، ولا تقصّرها. لإنهائه أوقفه'
+        if errors:
+            raise serializers.ValidationError(errors)
+        return attrs
 
     def validate_max_uses(self, value):
         # A platform coupon's count is the platform's to set.
@@ -3215,6 +3316,9 @@ class StoreCouponSerializer(serializers.ModelSerializer):
         request = self.context.get('request')
         if not request or not request.user or not request.user.is_authenticated:
             return False
+        ids = self.context.get('collected_ids')
+        if ids is not None:
+            return obj.pk in ids
         return obj.collections.filter(user=request.user).exists()
 
 
@@ -3223,15 +3327,27 @@ class CouponCollectionSerializer(serializers.ModelSerializer):
     coupon = StoreCouponSerializer(read_only=True)
     is_used = serializers.SerializerMethodField()
     is_expired = serializers.SerializerMethodField()
+    held_by_reservation = serializers.SerializerMethodField()
 
     class Meta:
         model = CouponCollection
         fields = [
-            'id', 'coupon', 'collected_at', 'is_used', 'is_expired',
+            'id', 'coupon', 'collected_at', 'is_used', 'is_expired', 'held_by_reservation',
         ]
 
+    def _order(self, obj):
+        return getattr(obj, 'used_in_reservation', None)
+
     def get_is_used(self, obj):
-        return hasattr(obj, 'used_in_reservation')
+        """On an order. One still waiting for payment only holds it
+        (held_by_reservation says which): cancelling it gives it back. Still
+        «used» here, so builds that read no held_by_reservation do not offer
+        it, and get a refusal, at checkout."""
+        return self._order(obj) is not None
+
+    def get_held_by_reservation(self, obj):
+        order = self._order(obj)
+        return order.pk if order is not None and order.status == 'pending' else None
 
     def get_is_expired(self, obj):
         return not obj.coupon.is_valid
@@ -3491,11 +3607,13 @@ class LiveSessionItemSerializer(serializers.ModelSerializer):
     item = ItemListSerializer(read_only=True)
     pay_in_full = serializers.SerializerMethodField()
     available_quantity = serializers.SerializerMethodField()
+    # The reserve sheet starts at it (Item.order_floor with available_quantity).
+    min_order_quantity = serializers.IntegerField(source='item.min_order_quantity', read_only=True)
 
     class Meta:
         model = LiveSessionItem
         fields = ['id', 'item', 'price', 'deposit_amount', 'pay_in_full', 'available_quantity',
-                  'order', 'status', 'shown_at', 'created_at']
+                  'min_order_quantity', 'order', 'status', 'shown_at', 'created_at']
         read_only_fields = ['status', 'shown_at', 'created_at']
 
     def get_available_quantity(self, obj):

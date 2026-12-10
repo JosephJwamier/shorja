@@ -2059,3 +2059,36 @@ def send_abroad_order_notices():
 
     logger.info("send_abroad_order_notices: %s notice(s) sent", sent)
     return f"Sent {sent} abroad notice(s)"
+
+
+# ---------------------------------------------------------------------------
+# Coupons (services/coupons.py): fan-outs off the request, and the daily recall
+# ---------------------------------------------------------------------------
+
+@shared_task
+def notify_coupon_stopped(coupon_id, by_staff=False):
+    """Tells everyone holding an unused copy that the coupon was stopped."""
+    from .models import StoreCoupon
+    from .services.coupons import notify_stopped
+
+    coupon = StoreCoupon.objects.select_related('store').filter(pk=coupon_id).first()
+    if coupon is not None:
+        notify_stopped(coupon, by_staff=by_staff)
+
+
+@shared_task
+def notify_store_followers_coupon(coupon_id):
+    """A store's followers hear about its new coupon (once a day per store)."""
+    from .models import StoreCoupon
+    from .services.coupons import notify_followers
+
+    coupon = StoreCoupon.objects.select_related('store').filter(pk=coupon_id).first()
+    return notify_followers(coupon) if coupon is not None else 0
+
+
+@shared_task
+def remind_expiring_coupons():
+    """Daily: collected, unused coupons ending within two days are recalled."""
+    from .services.coupons import remind_expiring
+
+    return remind_expiring()

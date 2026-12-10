@@ -546,6 +546,13 @@ class Item(models.Model):
     # keeps working unchanged, while every write goes through
     # ItemVariant.take_stock / return_stock, which recompute this.
     quantity = models.PositiveIntegerField(default=1, help_text="Number of items available")
+    # أقل كمية يقبلها البائع في الطلب الواحد (بائع الجملة لا يبيع قطعة).
+    # تُفحص على كل طريق يكتب فيه المشتري كمية: الحجز، والبث، وعرض السعر،
+    # وحجز المندوب، وطلب الجملة بين المتاجر. فإن بقي في المخزون أقل منها
+    # بِيع الباقي كله معاً، فلا تبقى قطع لا يشتريها أحد (order_floor).
+    min_order_quantity = models.PositiveIntegerField(
+        default=1, validators=[MinValueValidator(1), MaxValueValidator(100000)],
+        verbose_name='أقل كمية للطلب')
 
     # The axes a buyer picks along, e.g.
     #   [{"name": "اللون", "values": ["أحمر", "أزرق"]},
@@ -639,6 +646,21 @@ class Item(models.Model):
         if self.status not in ('draft', 'archived'):
             self.status = 'sold' if total == 0 else 'active'
         self.save(update_fields=['quantity', 'status'])
+
+    def order_floor(self, available):
+        """The fewest one order may take when `available` are left: the
+        seller's minimum, or all that is left once fewer remain."""
+        return max(1, min(self.min_order_quantity or 1, available))
+
+    def min_order_refusal(self, quantity, available):
+        """Why `quantity` is too few, in Arabic, or None when it is enough.
+        Stock is checked apart: this only answers "too few"."""
+        floor = self.order_floor(available)
+        if quantity >= floor:
+            return None
+        if floor < (self.min_order_quantity or 1):
+            return f'بقي من هذا المنتج {floor} فقط، ويُباع الباقي كله معاً'
+        return f'أقل كمية للطلب من هذا المنتج {floor}'
 
     def __str__(self):
         return f"{self.title} - {self.owner.username}"
@@ -1413,6 +1435,13 @@ class Reservation(models.Model):
     coupon_discount = models.DecimalField(
         max_digits=14, decimal_places=2, default=Decimal('0.00'),
         help_text='Amount discounted from total_price by the applied coupon'
+    )
+    # What the platform owes the seller for its own coupon on this order,
+    # fixed when the order is booked. Read at release instead of the coupon,
+    # so editing or deleting the coupon later cannot change a promise made.
+    platform_subsidy = models.DecimalField(
+        max_digits=14, decimal_places=2, default=Decimal('0.00'),
+        help_text='Platform-funded part of coupon_discount, frozen at booking'
     )
 
     # Accepted chat offer redeemed at reservation time (عرض مقبول بالشات).
@@ -2570,6 +2599,9 @@ class StoreCoupon(models.Model):
     # How many customers may collect it; empty = no limit. Each customer
     # collects a coupon once (CouponCollection's unique_together).
     max_uses = models.PositiveIntegerField(null=True, blank=True)
+    # Stopped by the platform (moderation), and its holders were told so:
+    # only staff bring it back, not the store (services/coupons.stop_coupon).
+    stopped_by_staff = models.BooleanField(default=False)
 
     class Meta:
         unique_together = ['store', 'code']
@@ -2589,10 +2621,14 @@ class StoreCoupon(models.Model):
                                    'كوبون المنصة يحتاج حداً أدنى للطلب أكبر من قيمته'})
 
     def remaining(self):
-        """How many more customers may collect it, or None for no limit."""
+        """How many more customers may collect it, or None for no limit. A
+        list annotates collected_count once for all its coupons."""
         if self.max_uses is None:
             return None
-        return max(self.max_uses - self.collections.count(), 0)
+        taken = getattr(self, 'collected_count', None)
+        if taken is None:
+            taken = self.collections.count()
+        return max(self.max_uses - taken, 0)
 
     @property
     def is_valid(self):
@@ -2617,6 +2653,8 @@ class CouponCollection(models.Model):
     # accounts (change it on one, verify it on the next), so the account
     # alone let one SIM collect the same coupon again and again.
     phone = models.CharField(max_length=20, blank=True, db_index=True, editable=False)
+    # The «ينتهي قريباً» reminder was sent (tasks.remind_expiring_coupons).
+    expiry_reminded_at = models.DateTimeField(null=True, blank=True, editable=False)
 
     class Meta:
         unique_together = ['user', 'coupon']
@@ -3185,6 +3223,9 @@ class Notification(models.Model):
         ('reel_liked', 'إعجاب بريل'),
         ('reel_comment', 'تعليق على ريل'),
         ('reel_comment_reply', 'رد على تعليق ريل'),
+        ('coupon_new', 'كوبون جديد من متجر تتابعه'),
+        ('coupon_stopped', 'إيقاف كوبون جمعته'),
+        ('coupon_expiring', 'كوبون يوشك أن ينتهي'),
         ('general', 'عام'),
     ]
 

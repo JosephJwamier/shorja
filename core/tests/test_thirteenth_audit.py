@@ -368,7 +368,9 @@ def platform_coupon_sale(w, funded=True):
     st = UserStore.objects.create(user=w.seller, name='s', is_active=True)
     c = StoreCoupon.objects.create(store=st, code='G', amount=D(5000), min_order_amount=0, platform_funded=funded)
     from core.tests.test_money_faults import P
+    # As booking does: the platform's promise is fixed on the order (platform_subsidy).
     r = res(w, total_price=P - D(5000), coupon_discount=D(5000), platform_commission_amount=D(0),
+            platform_subsidy=D(5000) if funded else D(0),
             applied_coupon=CouponCollection.objects.create(coupon=c, user=w.buyer))
     with transaction.atomic():
         complete_reservation(r, 'full')

@@ -189,6 +189,66 @@ def short_of_stock(available):
     }, status=status.HTTP_400_BAD_REQUEST)
 
 
+def below_min_order(item, quantity, available):
+    """Fewer than the seller sells at once (Item.min_order_quantity), as a
+    400 the app reads to raise the quantity itself; None when enough.
+    `available` is the stock of what is being bought: once fewer than the
+    minimum remain, all of them is the minimum (Item.order_floor)."""
+    message = item.min_order_refusal(quantity, available)
+    if message is None:
+        return None
+    return Response({
+        'success': False,
+        'code': 'below_min_order',
+        'min_quantity': item.order_floor(available),
+        'message': message,
+    }, status=status.HTTP_400_BAD_REQUEST)
+
+
+def coupon_refusal(collection, *, buyer, store_owner_id, line_total):
+    """Why this collected coupon cannot go on this order, as a Response, or
+    None when it can. `store_owner_id` is whose store the coupon must be
+    from: the seller's on an ordinary order, the representative's on theirs.
+    One place for both paths, so neither forgets a rule."""
+    def no(message, code=None, http=status.HTTP_400_BAD_REQUEST):
+        body = {'success': False, 'message': message}
+        if code:
+            body['code'] = code
+        return Response(body, status=http)
+
+    held = getattr(collection, 'used_in_reservation', None)
+    if held is not None:
+        if held.status == 'pending':
+            # An order not yet paid holds it; cancelling it, or its expiry,
+            # gives it back (wallet_utils.release_promotions).
+            return no(f'هذا الكوبون في حجز لم يُدفع بعد (#{held.pk}) — ألغِ ذلك الحجز ليعود إليك',
+                      code='coupon_held')
+        return no('تم استخدام هذا الكوبون مسبقاً', code='coupon_used')
+    coupon = collection.coupon
+    if not coupon.is_valid:
+        return no('انتهت صلاحية الكوبون أو أوقفه المتجر', code='coupon_invalid')
+    if coupon.store.user_id != store_owner_id:
+        return no('هذا الكوبون لا يخص متجر هذا المنتج', code='coupon_other_store')
+    # Collected before numbers had to be verified: still not usable.
+    if not buyer.phone_verified:
+        return no('وثّق رقم هاتفك أولاً لتستعمل الكوبون', code='phone_unverified')
+    if line_total < coupon.min_order_amount:
+        return no(f'الحد الأدنى لاستخدام هذا الكوبون {iqd(coupon.min_order_amount)}',
+                  code='coupon_below_minimum')
+    return None
+
+
+def coupon_discount_for(coupon, line_total):
+    """What a coupon takes off `line_total`. The platform's coupon is a fixed
+    sum off an order always larger than it (StoreCoupon.clean). A store's is
+    a discount, not a gift: never more than COUPON_MAX_PERCENT, or one that
+    left a dinar to pay made a confirmed sale and a review for no commission."""
+    if coupon.platform_funded:
+        return min(coupon.amount, line_total)
+    return min(coupon.amount,
+               (line_total * settings.COUPON_MAX_PERCENT / 100).quantize(Decimal('0.01')))
+
+
 def short_of_money(required, available):
     """The wallet cannot pay what is due now. The app offers to top it up
     (code insufficient_balance), and shows how much is missing."""
@@ -2982,6 +3042,7 @@ class LiveSessionViewSet(mixins.CreateModelMixin, mixins.RetrieveModelMixin,
             'deposit_amount': str(queue_item.deposit_amount),
             'pay_in_full': get_active_delivery_company() is None,
             'available_quantity': live_stock(queue_item.item),
+            'min_order_quantity': queue_item.item.min_order_quantity,
         })
 
         return Response({
@@ -3146,6 +3207,7 @@ class LiveSessionViewSet(mixins.CreateModelMixin, mixins.RetrieveModelMixin,
             'deposit_amount': str(queue_item.deposit_amount),
             'pay_in_full': get_active_delivery_company() is None,
             'available_quantity': live_stock(queue_item.item),
+            'min_order_quantity': queue_item.item.min_order_quantity,
         })
 
         return Response({
@@ -3226,6 +3288,7 @@ class LiveSessionViewSet(mixins.CreateModelMixin, mixins.RetrieveModelMixin,
             'deposit_amount': str(queue_item.deposit_amount),
             'pay_in_full': get_active_delivery_company() is None,
             'available_quantity': live_stock(queue_item.item),
+            'min_order_quantity': queue_item.item.min_order_quantity,
         })
 
         return Response({
@@ -3640,6 +3703,9 @@ class LiveSessionViewSet(mixins.CreateModelMixin, mixins.RetrieveModelMixin,
                 live_variant = ItemVariant.objects.select_for_update().get(pk=live_variant.pk)
                 if quantity > live_variant.quantity:
                     return short_of_stock(live_variant.quantity)
+                refusal = below_min_order(item, quantity, live_variant.quantity)
+                if refusal:
+                    return refusal
 
                 total_price = queue_item.price * quantity
                 if total_price > MAX_AMOUNT:
@@ -4979,6 +5045,12 @@ class ReservationViewSet(mixins.RetrieveModelMixin,
                         'success': False,
                         'message': f'المتوفّر {variant.quantity} فقط'
                     }, status=status.HTTP_400_BAD_REQUEST)
+                # An offer the seller accepted names its own quantity: they
+                # agreed to it, under their minimum or not.
+                if not offer_message_id:
+                    refusal = below_min_order(item, quantity, variant.quantity)
+                    if refusal:
+                        return refusal
 
                 # A variant can carry its own price; the buyer pays for the
                 # combination they chose.
@@ -4998,36 +5070,11 @@ class ReservationViewSet(mixins.RetrieveModelMixin,
                             'message': 'الكوبون غير موجود في محفظتك'
                         }, status=status.HTTP_404_NOT_FOUND)
 
-                    if hasattr(coupon_collection, 'used_in_reservation'):
-                        return Response({
-                            'success': False,
-                            'message': 'تم استخدام هذا الكوبون مسبقاً'
-                        }, status=status.HTTP_400_BAD_REQUEST)
-
-                    if not coupon_collection.coupon.is_valid:
-                        return Response({
-                            'success': False,
-                            'message': 'انتهت صلاحية الكوبون'
-                        }, status=status.HTTP_400_BAD_REQUEST)
-
-                    if coupon_collection.coupon.store.user_id != item.owner_id:
-                        return Response({
-                            'success': False,
-                            'message': 'هذا الكوبون لا يخص متجر هذا المنتج'
-                        }, status=status.HTTP_400_BAD_REQUEST)
-
-                    # Collected before numbers had to be verified: still not usable.
-                    if not request.user.phone_verified:
-                        return Response({
-                            'success': False, 'code': 'phone_unverified',
-                            'message': 'وثّق رقم هاتفك أولاً لتستعمل الكوبون'
-                        }, status=status.HTTP_400_BAD_REQUEST)
-
-                    if (unit_price * quantity) < coupon_collection.coupon.min_order_amount:
-                        return Response({
-                            'success': False,
-                            'message': f'الحد الأدنى لاستخدام هذا الكوبون هو {coupon_collection.coupon.min_order_amount} IQD'
-                        }, status=status.HTTP_400_BAD_REQUEST)
+                    refusal = coupon_refusal(coupon_collection, buyer=request.user,
+                                             store_owner_id=item.owner_id,
+                                             line_total=unit_price * quantity)
+                    if refusal:
+                        return refusal
 
                 # Redeem an accepted chat offer (عرض مقبول) as this
                 # reservation's negotiated price, if provided
@@ -5113,18 +5160,12 @@ class ReservationViewSet(mixins.RetrieveModelMixin,
                 else:
                     deposit_amount = fixed_listing.deposit_amount * quantity
 
-                if coupon_collection and coupon_collection.coupon.platform_funded:
-                    # The platform's coupon is a fixed sum off an order above its
-                    # minimum, which is always larger than the sum (StoreCoupon.clean).
-                    coupon_discount = min(coupon_collection.coupon.amount, total_price)
-                    total_price -= coupon_discount
-                    deposit_amount = min(deposit_amount, total_price)
-                elif coupon_collection:
-                    # A coupon is a discount, not a gift: one that left a dinar
-                    # to pay made a confirmed sale and a review for no commission.
-                    coupon_discount = min(
-                        coupon_collection.coupon.amount,
-                        (total_price * settings.COUPON_MAX_PERCENT / 100).quantize(Decimal('0.01')))
+                platform_subsidy = Decimal('0.00')
+                if coupon_collection:
+                    coupon_discount = coupon_discount_for(coupon_collection.coupon, total_price)
+                    if coupon_collection.coupon.platform_funded:
+                        # Fixed now: what the platform owes the seller for its coupon.
+                        platform_subsidy = coupon_discount
                     total_price -= coupon_discount
                     # The deposit was sized on the undiscounted price; a big
                     # coupon could leave it larger than the whole order, which
@@ -5168,6 +5209,7 @@ class ReservationViewSet(mixins.RetrieveModelMixin,
                     delivery_location=delivery_location,
                     applied_coupon=coupon_collection,
                     coupon_discount=coupon_discount,
+                    platform_subsidy=platform_subsidy,
                     applied_offer=offer_message,
                     warranty_days=item.warranty_days,
                     platform_commission_percent=commission_percent,
@@ -7389,6 +7431,9 @@ class RepresentativeViewSet(viewsets.ModelViewSet):
                         'success': False,
                         'message': f'المتوفّر {variant.quantity} فقط'
                     }, status=status.HTTP_400_BAD_REQUEST)
+                refusal = below_min_order(item, quantity, variant.quantity)
+                if refusal:
+                    return refusal
 
                 # Check for existing active reservation by this user
                 existing = Reservation.objects.filter(
@@ -7417,14 +7462,61 @@ class RepresentativeViewSet(viewsets.ModelViewSet):
 
                 # Commission is calculated on total sale price, not on deposit
                 commission_amount = (total_price * representative_assignment.commission_percentage) / 100
+                from .services.commission import commission_for
+                platform_percent, platform_amount = commission_for(item, total_price)
+
+                # A coupon on this path is the representative's: one from their
+                # own store. Theirs to pay, out of their commission, so the
+                # seller receives exactly what they would without it; the
+                # platform's commission stays on the full price. A platform
+                # coupon on their store is the platform's to pay, as anywhere.
+                coupon_collection = None
+                coupon_discount = platform_subsidy = Decimal('0.00')
+                coupon_collection_id = serializer.validated_data.get('coupon_collection_id')
+                if coupon_collection_id:
+                    coupon_collection = CouponCollection.objects.select_for_update().select_related(
+                        'coupon', 'coupon__store').filter(
+                        id=coupon_collection_id, user=request.user).first()
+                    if coupon_collection is None:
+                        return Response({'success': False, 'message': 'الكوبون غير موجود في محفظتك'},
+                                        status=status.HTTP_404_NOT_FOUND)
+                    refusal = coupon_refusal(
+                        coupon_collection, buyer=request.user,
+                        store_owner_id=representative_assignment.representative_id,
+                        line_total=total_price)
+                    if refusal:
+                        return refusal
+                    coupon = coupon_collection.coupon
+                    commission_amount = commission_amount.quantize(Decimal('0.01'))
+                    if coupon.platform_funded:
+                        coupon_discount = platform_subsidy = coupon_discount_for(coupon, total_price)
+                        platform_percent, platform_amount = commission_for(
+                            item, total_price - coupon_discount)
+                        # The representative and the platform are paid out of
+                        # what the buyer pays; the subsidy goes to the seller
+                        # after. A coupon that leaves too little for both
+                        # would shortchange the representative.
+                        if commission_amount + platform_amount > total_price - coupon_discount:
+                            return Response({
+                                'success': False, 'code': 'coupon_no_room',
+                                'message': 'لا يُستعمل هذا الكوبون على هذا المنتج'},
+                                status=status.HTTP_400_BAD_REQUEST)
+                    else:
+                        coupon_discount = min(coupon_discount_for(coupon, total_price), commission_amount)
+                        if coupon_discount <= 0:
+                            return Response({
+                                'success': False, 'code': 'coupon_no_commission',
+                                'message': 'لا يُستعمل هذا الكوبون على هذا المنتج'},
+                                status=status.HTTP_400_BAD_REQUEST)
+                        commission_amount -= coupon_discount
+                    total_price -= coupon_discount
+                    deposit_amount = min(deposit_amount, total_price)
 
                 expiry_time = timezone.now() + timedelta(
                     hours=getattr(settings, 'RESERVATION_EXPIRY_HOURS', 24)
                 )
 
                 # Create reservation WITH representative info
-                from .services.commission import commission_for
-                platform_percent, platform_amount = commission_for(item, total_price)
                 reservation = Reservation.objects.create(
                     item=item,
                     variant=variant,
@@ -7439,18 +7531,25 @@ class RepresentativeViewSet(viewsets.ModelViewSet):
                     commission_amount=commission_amount,
                     platform_commission_percent=platform_percent,
                     platform_commission_amount=platform_amount,
+                    applied_coupon=coupon_collection,
+                    coupon_discount=coupon_discount,
+                    platform_subsidy=platform_subsidy,
                     abroad_terms_accepted_at=timezone.now() if item.ships_from_abroad else None,
                 )
 
                 # === NEW: Create pending commission transaction for representative ===
-                Transaction.objects.create(
-                    user=representative_assignment.representative,
-                    transaction_type='commission',
-                    amount=commission_amount,
-                    status='pending',  # Will be completed when payment is released
-                    item=item,
-                    reservation=reservation
-                )
+                # None when their own coupon took all of it: a pending row for
+                # nothing would never close (release pays no commission), and
+                # it holds account deletion back (services/account_deletion).
+                if commission_amount > 0:
+                    Transaction.objects.create(
+                        user=representative_assignment.representative,
+                        transaction_type='commission',
+                        amount=commission_amount,
+                        status='pending',  # Will be completed when payment is released
+                        item=item,
+                        reservation=reservation
+                    )
 
                 # The stock is taken when the buyer completes, as for any order.
 
@@ -7722,6 +7821,9 @@ class ItemTransferViewSet(viewsets.ModelViewSet):
                 return Response({'success': False,
                                  'message': f'المتوفّر {variant.quantity} فقط'},
                                 status=status.HTTP_400_BAD_REQUEST)
+            refusal = below_min_order(item, v.get('quantity', 1), variant.quantity)
+            if refusal:
+                return refusal
             transfer = ItemTransfer.objects.create(
                 item=item,
                 variant=variant,
@@ -8393,6 +8495,9 @@ class ChatViewSet(viewsets.ModelViewSet):
                 'success': False,
                 'message': f'الكمية المتوفرة من هذا المنتج {variant.quantity} فقط'
             }, status=status.HTTP_400_BAD_REQUEST)
+        refusal = below_min_order(chat.item, quantity, variant.quantity)
+        if refusal:
+            return refusal
 
         try:
             content = f"عرض سعر: {iqd(offer_amount)} لعدد {quantity}"
@@ -9028,6 +9133,10 @@ class UserStoreViewSet(viewsets.ModelViewSet):
         """
         if self.action in ['list', 'retrieve', 'public_store', 'store_items']:
             return [AllowAny()]
+        # A store's coupons are an offer to anyone browsing: a guest sees
+        # them (and signs up to collect). Creating one stays the owner's.
+        if self.action == 'coupons' and self.request.method == 'GET':
+            return [AllowAny()]
         return [IsAuthenticated()]
 
     def get_queryset(self):
@@ -9451,17 +9560,33 @@ class UserStoreViewSet(viewsets.ModelViewSet):
     # ─────────────────────────────────────────────────────────────
     # Store coupons (كوبونات المتجر)
     # ─────────────────────────────────────────────────────────────
-    @action(detail=True, methods=['get', 'post'], permission_classes=[IsAuthenticated],
+    def _coupon_list_context(self, request, coupons):
+        """The viewer's collected ids for the whole list in one query, so the
+        serializer does not ask per coupon (StoreCouponSerializer)."""
+        ids = set()
+        if request.user.is_authenticated:
+            ids = set(CouponCollection.objects.filter(
+                user=request.user, coupon__in=coupons).values_list('coupon_id', flat=True))
+        return {'request': request, 'collected_ids': ids}
+
+    @action(detail=True, methods=['get', 'post'], permission_classes=[AllowAny],
             parser_classes=[JSONParser, MultiPartParser, FormParser])
     def coupons(self, request, pk=None):
         """
-        GET: list coupons for this store (owner sees all incl. inactive/expired
-        for management; everyone else sees only active, non-expired coupons).
+        GET: the store's coupons. Anyone, signed in or not, sees the live ones
+        a customer can still collect: a guest sees the offer that is a reason
+        to sign up. The owner sees every coupon, stopped and spent ones too
+        (their «إدارة الكوبونات», as every app build asks it), and with
+        ?public=1 what their customers see (their own store page).
 
-        POST: create a new coupon for this store (owner only).
+        POST: create a new coupon for this store (owner only). The store's
+        followers hear of it (once a day per store).
         """
+        from django.db.models import Count
+        from .tasks import notify_store_followers_coupon
+
         store = get_object_or_404(UserStore, pk=pk)
-        is_owner = request.user.is_authenticated and store.user == request.user
+        is_owner = request.user.is_authenticated and store.user_id == request.user.id
 
         if request.method == 'POST':
             if not is_owner:
@@ -9469,6 +9594,10 @@ class UserStoreViewSet(viewsets.ModelViewSet):
                     'success': False,
                     'message': 'يمكنك فقط إضافة كوبونات لمتجرك الخاص'
                 }, status=status.HTTP_403_FORBIDDEN)
+            if store.suspended_by_admin:
+                return Response({'success': False, 'code': 'store_suspended',
+                                 'message': 'متجرك موقوف من الإدارة — لا كوبونات جديدة حتى يعود'},
+                                status=status.HTTP_403_FORBIDDEN)
 
             serializer = StoreCouponSerializer(
                 data=request.data, context={'request': request}
@@ -9481,12 +9610,14 @@ class UserStoreViewSet(viewsets.ModelViewSet):
                 }, status=status.HTTP_400_BAD_REQUEST)
 
             try:
-                coupon = serializer.save(store=store)
+                with transaction.atomic():
+                    coupon = serializer.save(store=store)
             except IntegrityError:
                 return Response({
                     'success': False,
                     'message': 'يوجد كوبون بنفس الكود مسبقاً في متجرك'
                 }, status=status.HTTP_400_BAD_REQUEST)
+            transaction.on_commit(lambda: notify_store_followers_coupon.delay(coupon.id))
 
             return Response({
                 'success': True,
@@ -9496,22 +9627,23 @@ class UserStoreViewSet(viewsets.ModelViewSet):
                 ).data
             }, status=status.HTTP_201_CREATED)
 
-        # GET
-        if is_owner:
-            coupons = store.coupons.all()
+        # GET. The count's GROUP BY drops Meta.ordering: newest first, said again.
+        queryset = store.coupons.annotate(collected_count=Count('collections')).order_by('-created_at')
+        if is_owner and request.query_params.get('public') != '1':
+            # Their «إدارة الكوبونات»: everything, stopped and spent too.
+            # (?public=1 is their own store page, as customers see it.)
+            coupons = list(queryset)
+        elif not is_owner and (store.suspended_by_admin or not is_open(store.user)):
+            coupons = []
         else:
-            mine = set()
-            if request.user.is_authenticated:
-                mine = set(CouponCollection.objects.filter(
-                    user=request.user, coupon__store=store).values_list('coupon_id', flat=True))
-            coupons = [c for c in store.coupons.filter(is_active=True)
-                       if c.is_valid and (c.id in mine or c.remaining() != 0)]
+            context = self._coupon_list_context(request, queryset)
+            coupons = [c for c in queryset.filter(is_active=True)
+                       if c.is_valid and (c.id in context['collected_ids'] or c.remaining() != 0)]
+        context = self._coupon_list_context(request, coupons)
         return Response({
             'success': True,
             'count': len(coupons),
-            'data': StoreCouponSerializer(
-                coupons, many=True, context={'request': request}
-            ).data
+            'data': StoreCouponSerializer(coupons, many=True, context=context).data
         }, status=status.HTTP_200_OK)
 
     @action(detail=True, methods=['patch', 'delete'],
@@ -9519,7 +9651,13 @@ class UserStoreViewSet(viewsets.ModelViewSet):
             permission_classes=[IsAuthenticated],
             parser_classes=[JSONParser, MultiPartParser, FormParser])
     def coupon_detail(self, request, pk=None, coupon_id=None):
-        """Update or delete one of your store's coupons (owner only)"""
+        """Update or delete one of your store's coupons (owner only).
+
+        Once customers hold it, an edit may only favour them (the serializer
+        says which), and stopping it tells them. Delete removes a coupon nobody
+        collected (its code is free again); one customers hold is stopped."""
+        from .services.coupons import stop_coupon
+
         store = get_object_or_404(UserStore, pk=pk)
         if store.user != request.user:
             return Response({
@@ -9537,14 +9675,20 @@ class UserStoreViewSet(viewsets.ModelViewSet):
             }, status=status.HTTP_403_FORBIDDEN)
 
         if request.method == 'DELETE':
-            # Soft-delete: CouponCollection CASCADEs from StoreCoupon, so a
-            # hard delete would silently wipe every customer's "collected"
-            # record for it. is_active=False just stops it being usable/listed.
-            coupon.is_active = False
-            coupon.save(update_fields=['is_active'])
+            with transaction.atomic():
+                # Locked as collect() locks it: a collection cannot slip in
+                # between the check and a delete that would cascade it away.
+                coupon = StoreCoupon.objects.select_for_update().get(pk=coupon.pk)
+                if not coupon.collections.exists():
+                    coupon.delete()
+                    return Response({'success': True, 'message': 'تم حذف الكوبون'},
+                                    status=status.HTTP_200_OK)
+                # CouponCollection CASCADEs from StoreCoupon: a hard delete
+                # would wipe every customer's copy. Stopped, they are told.
+                stop_coupon(coupon)
             return Response({
-                'success': True,
-                'message': 'تم حذف الكوبون'
+                'success': True, 'code': 'coupon_stopped',
+                'message': 'جمعه زبائن، فأُوقف بدل أن يُحذف وأُبلغوا بذلك'
             }, status=status.HTTP_200_OK)
 
         serializer = StoreCouponSerializer(
@@ -9558,8 +9702,14 @@ class UserStoreViewSet(viewsets.ModelViewSet):
                 'errors': serializer.errors
             }, status=status.HTTP_400_BAD_REQUEST)
 
+        stopping = coupon.is_active and serializer.validated_data.get('is_active') is False
         try:
-            serializer.save()
+            with transaction.atomic():
+                if stopping:
+                    serializer.validated_data.pop('is_active')
+                serializer.save()
+                if stopping:
+                    stop_coupon(coupon)
         except IntegrityError:
             return Response({
                 'success': False,
@@ -9579,57 +9729,90 @@ class UserStoreViewSet(viewsets.ModelViewSet):
             permission_classes=[IsAuthenticated])
     def collect_coupon(self, request, pk=None, coupon_id=None):
         """Collect a coupon from this store (جمع الكوبون)"""
+        from .services.coupons import CollectRefused, collect
+
         store = get_object_or_404(UserStore, pk=pk)
-        try:
-            coupon = store.coupons.get(id=coupon_id, is_active=True)
-        except StoreCoupon.DoesNotExist:
+        coupon = store.coupons.select_related('store', 'store__user').filter(
+            id=coupon_id, is_active=True).first()
+        if coupon is None:
             return Response({
                 'success': False, 'message': 'الكوبون غير متوفّر'
             }, status=status.HTTP_404_NOT_FOUND)
-        if not coupon.is_valid:
-            return Response({
-                'success': False, 'message': 'انتهت صلاحية الكوبون'
-            }, status=status.HTTP_400_BAD_REQUEST)
-        # One account per person: a verified number. Otherwise a coupon is
-        # collected again by every account its owner opens.
-        if not request.user.phone_verified:
-            return Response({
-                'success': False, 'code': 'phone_unverified',
-                'message': 'وثّق رقم هاتفك أولاً لتجمع الكوبونات'
-            }, status=status.HTTP_400_BAD_REQUEST)
-        with transaction.atomic():
-            # Locked, so two customers cannot both take the last one.
-            coupon = StoreCoupon.objects.select_for_update().get(pk=coupon.pk)
-            if not CouponCollection.objects.filter(user=request.user, coupon=coupon).exists():
-                if CouponCollection.objects.filter(coupon=coupon, phone=request.user.phone).exists():
-                    return Response({
-                        'success': False, 'code': 'coupon_taken_by_number',
-                        'message': 'جُمع هذا الكوبون برقم هاتفك من قبل'
-                    }, status=status.HTTP_400_BAD_REQUEST)
-                if coupon.max_uses is not None and coupon.collections.count() >= coupon.max_uses:
-                    return Response({
-                        'success': False, 'code': 'coupon_exhausted',
-                        'message': 'نفدت كمية هذا الكوبون'
-                    }, status=status.HTTP_400_BAD_REQUEST)
-                CouponCollection.objects.create(user=request.user, coupon=coupon,
-                                                phone=request.user.phone or '')
+        try:
+            collect(request.user, coupon)
+        except CollectRefused as refused:
+            return Response({'success': False, 'code': refused.code, 'message': refused.message},
+                            status=status.HTTP_400_BAD_REQUEST)
         return Response({
             'success': True,
             'message': 'تم جمع الكوبون',
             'data': StoreCouponSerializer(coupon, context={'request': request}).data
         }, status=status.HTTP_200_OK)
 
-    @action(detail=False, methods=['get'], permission_classes=[IsAuthenticated])
-    def my_coupons(self, request):
-        """كوبوناتي — الكوبونات التي جمعتها من كل المتاجر"""
-        collections = CouponCollection.objects.filter(
-            user=request.user
-        ).select_related('coupon', 'coupon__store', 'used_in_reservation')
+    @action(detail=False, methods=['post'], url_path='coupons/collect-by-code',
+            permission_classes=[IsAuthenticated],
+            parser_classes=[JSONParser, MultiPartParser, FormParser])
+    def collect_coupon_by_code(self, request):
+        """Collect a coupon by the code a store published (on Instagram, on a
+        bag). With store_id, from that store; without, a code two stores
+        share is refused rather than guessed (services.coupons.find_by_code)."""
+        from .services.coupons import CollectRefused, collect, find_by_code
+
+        store = None
+        store_id = request.data.get('store_id')
+        if store_id not in (None, ''):
+            try:
+                store = UserStore.objects.filter(pk=int(store_id)).first()
+            except (TypeError, ValueError):
+                return Response({'success': False, 'message': 'رقم المتجر غير صالح'},
+                                status=status.HTTP_400_BAD_REQUEST)
+            if store is None:
+                return Response({'success': False, 'message': 'المتجر غير موجود'},
+                                status=status.HTTP_404_NOT_FOUND)
+        try:
+            coupon = find_by_code(request.data.get('code'), store=store)
+            collect(request.user, coupon)
+        except CollectRefused as refused:
+            return Response({'success': False, 'code': refused.code, 'message': refused.message},
+                            status=status.HTTP_400_BAD_REQUEST)
         return Response({
             'success': True,
-            'count': collections.count(),
+            'message': 'تم جمع الكوبون من %s' % coupon.store.name,
+            'data': StoreCouponSerializer(coupon, context={'request': request}).data
+        }, status=status.HTTP_200_OK)
+
+    @action(detail=False, methods=['get'], permission_classes=[IsAuthenticated])
+    def my_coupons(self, request):
+        """كوبوناتي — الكوبونات التي جمعتها من كل المتاجر.
+
+        ?store=<id> narrows it to one store and ?usable=1 to what can still go
+        on an order: the product page asks for exactly that, instead of every
+        coupon the customer ever collected on every visit."""
+        from django.db.models import Count
+
+        # The count's GROUP BY drops Meta.ordering: newest first, said again.
+        collections = CouponCollection.objects.filter(user=request.user).select_related(
+            'coupon', 'coupon__store', 'used_in_reservation'
+        ).annotate(coupon_collected_count=Count('coupon__collections')).order_by('-collected_at')
+        store_id = request.query_params.get('store')
+        if store_id:
+            if not str(store_id).isdigit():
+                return Response({'success': False, 'message': 'رقم المتجر غير صالح'},
+                                status=status.HTTP_400_BAD_REQUEST)
+            collections = collections.filter(coupon__store_id=int(store_id))
+        if request.query_params.get('usable') == '1':
+            collections = collections.filter(
+                used_in_reservation__isnull=True, coupon__is_active=True).filter(
+                Q(coupon__expires_at__isnull=True) | Q(coupon__expires_at__gt=timezone.now()))
+        collections = list(collections)
+        for c in collections:
+            c.coupon.collected_count = c.coupon_collected_count
+        return Response({
+            'success': True,
+            'count': len(collections),
             'data': CouponCollectionSerializer(
-                collections, many=True, context={'request': request}
+                collections, many=True,
+                context={'request': request, 'collected_ids': {c.coupon_id for c in collections}}
             ).data
         }, status=status.HTTP_200_OK)
 

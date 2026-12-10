@@ -41,3 +41,6 @@ class CoreConfig(AppConfig):
         auditlog.register(TransferBatch)
         auditlog.register(MoneySnapshot)
         auditlog.register(Report)
+        # Coupons: one the platform pays for spends its money (money/audit.py).
+        from .models import StoreCoupon
+        auditlog.register(StoreCoupon)

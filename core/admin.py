@@ -4,7 +4,7 @@ from decimal import Decimal, InvalidOperation
 from django.contrib import admin, messages
 from django.contrib.admin.helpers import ACTION_CHECKBOX_NAME
 from django.contrib.auth.admin import UserAdmin as DjangoUserAdmin
-from django.core.exceptions import PermissionDenied
+from django.core.exceptions import PermissionDenied, ValidationError
 from django.db.models import Count, F, Q, Sum
 from django.shortcuts import get_object_or_404, redirect
 from django.template.response import TemplateResponse
@@ -393,13 +393,23 @@ class UserStoreAdmin(ModelAdmin):
             changed += old != new
         self.message_user(request, 'أُعيد الحساب؛ تغيّر مستوى %d متجر.' % changed, level=messages.SUCCESS)
 
-    @admin.action(description='منح كوبون مكافأة لزبائن المتاجر المحددة', permissions=['change'])
+    @admin.action(description='منح كوبون مكافأة لزبائن المتاجر المحددة', permissions=['wholesale'])
     def grant_reward_coupon(self, request, queryset):
-        """Creates a store coupon on the store's behalf so its customers can
-        collect it (the platform's thank-you to a badged store). The discount
-        is borne the same way as the store's own coupons; a platform-funded
-        variant would need a platform account and is a separate decision."""
-        from .services.store_badges import grant_reward_coupon
+        """Creates a coupon on the store's behalf so its customers can collect
+        it: the platform's thank-you to a badged store, and the platform pays
+        its discount (platform_funded). Spending the platform's money is
+        finance's call, like the wholesale badge (has_wholesale_permission)."""
+        from .services.coupons import platform_coupon_problem
+        from .services.store_badges import REWARD_COUPON, grant_reward_coupon
+        # The same line as any coupon the platform pays (StoreCouponAdmin):
+        # above the manager's limit, the manager grants it.
+        problem = platform_coupon_problem(
+            amount=REWARD_COUPON['amount'], max_uses=REWARD_COUPON['max_uses'],
+            expires_at=timezone.now() + timedelta(days=REWARD_COUPON['days']),
+            finance=True, superuser=request.user.is_superuser)
+        if problem:
+            self.message_user(request, problem, level=messages.ERROR)
+            return
         made = sum(1 for st in queryset if grant_reward_coupon(st, by=request.user))
         self.message_user(request, 'أُنشئ %d كوبون مكافأة (5,000 IQD، حد أدنى 50,000، 30 يوماً).' % made,
                           level=messages.SUCCESS)
@@ -1120,20 +1130,86 @@ class MessageAdmin(ModelAdmin):
 
 @admin.register(StoreCoupon)
 class StoreCouponAdmin(ModelAdmin):
+    """Content staff moderate store coupons (stop one); a coupon's money is
+    finance's. Whoever may not approve withdrawals sees the money fields
+    read-only, and a coupon the platform pays for is finance's whole."""
     list_display = ('code', 'store', 'amount', 'min_order_amount', 'platform_funded',
                     'max_uses', 'is_active', 'expires_at', 'created_at')
     list_filter = ('platform_funded', 'is_active', 'created_at')
     search_fields = ('code', 'store__name')
     raw_id_fields = ('store',)
     list_select_related = ('store', 'store__user')
+    actions = ['stop_coupons']
+    MONEY_FIELDS = ('amount', 'min_order_amount', 'max_uses', 'platform_funded', 'expires_at')
+
+    @staticmethod
+    def _finance(request):
+        return request.user.has_perm('core.change_withdrawalrequest')
+
+    def get_readonly_fields(self, request, obj=None):
+        if self._finance(request):
+            return ()
+        if obj is not None and obj.platform_funded:
+            return tuple(f.name for f in obj._meta.fields)
+        return self.MONEY_FIELDS
+
+    def get_form(self, request, obj=None, **kwargs):
+        form = super().get_form(request, obj, **kwargs)
+        finance, superuser = self._finance(request), request.user.is_superuser
+
+        class CouponForm(form):
+            def clean(self):
+                from .services.coupons import platform_coupon_problem
+                data = super().clean()
+                # Read-only for whoever is not finance: then absent here, and
+                # the coupon keeps what it was.
+                if not data.get('platform_funded'):
+                    return data
+                problem = platform_coupon_problem(
+                    amount=data.get('amount'), max_uses=data.get('max_uses'),
+                    expires_at=data.get('expires_at'), finance=finance, superuser=superuser)
+                if problem:
+                    raise ValidationError(problem)
+                return data
+        return CouponForm
+
+    def has_delete_permission(self, request, obj=None):
+        """Deleting a coupon customers collected wipes their copies with it
+        (CASCADE). Stop it instead; only one nobody collected is deleted."""
+        if obj is None:
+            return False
+        return super().has_delete_permission(request, obj) and not obj.collections.exists()
+
+    def save_model(self, request, obj, form, change):
+        # Staff turning a coupon back on lift their own stop.
+        if obj.is_active:
+            obj.stopped_by_staff = False
+        super().save_model(request, obj, form, change)
+
+    @admin.action(description='إيقاف الكوبونات المحددة', permissions=['change'])
+    def stop_coupons(self, request, queryset):
+        from .services.coupons import stop_coupon
+        count = sum(1 for c in queryset.filter(is_active=True) if stop_coupon(c, by_staff=True))
+        self.message_user(request, 'أُوقف %d كوبون، وأُبلغ من جمعه.' % count, level=messages.SUCCESS)
 
 
 @admin.register(CouponCollection)
 class CouponCollectionAdmin(ModelAdmin):
+    """Read-only: a coupon reaches a customer by collecting it (one per
+    verified number, within its count). Adding rows here skipped both."""
     list_display = ('user', 'coupon', 'collected_at')
     search_fields = ('user__username', 'coupon__code')
     raw_id_fields = ('user', 'coupon')
     list_select_related = ('user', 'coupon', 'coupon__store')
+
+    def has_add_permission(self, request):
+        return False
+
+    def has_change_permission(self, request, obj=None):
+        return False
+
+    def has_delete_permission(self, request, obj=None):
+        return False
 
 
 # =============================================================================

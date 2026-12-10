@@ -210,9 +210,11 @@ def grant_reward_coupon(store, *, by=None, amount=None, min_order_amount=None, d
 
     now = timezone.now()
     # Not twice at once — but one every customer has already collected is
-    # spent, and must not hold the store's next one back for a month.
+    # spent, and must not hold the store's next one back for a month. A
+    # stopped one still counts until its month is over: stopping the live
+    # coupon was a way to grant the same store another at once.
     live = StoreCoupon.objects.filter(
-        store=store, is_active=True, description__startswith='مكافأة',
+        store=store, platform_funded=True, description__startswith='مكافأة',
     ).filter(Q(expires_at__isnull=True) | Q(expires_at__gt=now))
     if any(c.remaining() != 0 for c in live):
         return None

@@ -492,6 +492,13 @@ CELERY_BEAT_SCHEDULE = {
         'task': 'core.money.tasks.take_nightly_snapshot',
         'schedule': crontab(hour=0, minute=5),
     },
+    # Collected coupons ending within two days: one reminder each
+    # (core/services/coupons.py: remind_expiring). Mid-morning, when people
+    # read their phones.
+    'coupon-expiry-reminders': {
+        'task': 'core.tasks.remind_expiring_coupons',
+        'schedule': crontab(hour=10, minute=0),
+    },
 
     # Reels
     'cleanup-orphaned-reel-uploads': {

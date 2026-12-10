@@ -18,7 +18,8 @@ from django.urls import NoReverseMatch, reverse
 VERBS = {0: 'أنشأ', 1: 'عدّل', 2: 'حذف', 3: 'اطّلع على'}
 CATEGORIES = {
     'money': ('المال', ('withdrawalrequest', 'walletcorrection', 'transferbatch', 'moneysnapshot',
-                        'wallet', 'depositrequest', 'transaction', 'installmentplan')),
+                        'wallet', 'depositrequest', 'transaction', 'installmentplan',
+                        'storecoupon')),
     'people': ('الناس والمتاجر', ('user', 'storebadge', 'userstore', 'report', 'staffnote')),
     'orders': ('الطلبات والنزاعات', ('dispute', 'reservation', 'deliveryorder')),
 }
@@ -184,13 +185,35 @@ def _dispute(entry, obj, changes):
     return None
 
 
+def _coupon(entry, obj, changes):
+    """A coupon is money when the platform pays it: who created one, put a
+    store's coupon on the platform, changed its value, or stopped one."""
+    if obj is None:
+        return None
+    store = obj.store.name if obj.store_id else ''
+    if entry.action == 0 and obj.platform_funded:
+        return (f'أنشأ {{who}} كوبوناً تدفعه الشورجة لمتجر «{store}»: {obj.code} بـ '
+                f'{_iqd(obj.amount)} لـ {obj.max_uses} زبوناً'), obj.description
+    _old, funded = _pair(changes, 'platform_funded')
+    if funded in ('True', 'true', '1'):
+        return f'جعل {{who}} كوبون {obj.code} في متجر «{store}» على حساب الشورجة', ''
+    _old, active = _pair(changes, 'is_active')
+    if active in ('False', 'false', '0'):
+        return f'أوقف {{who}} كوبون {obj.code} في متجر «{store}»', ''
+    if 'amount' in changes:
+        old, new = _pair(changes, 'amount')
+        return f'غيّر {{who}} قيمة كوبون {obj.code} في متجر «{store}» من {_iqd(old)} إلى {_iqd(new)}', ''
+    return None
+
+
 SPECIAL = {
     'withdrawalrequest': _withdrawal, 'walletcorrection': _correction, 'transferbatch': _batch,
     'moneysnapshot': _snapshot, 'user': _user, 'storebadge': _badge, 'dispute': _dispute,
+    'storecoupon': _coupon,
 }
 RELATED = {
     'withdrawalrequest': ('user',), 'walletcorrection': ('user',), 'storebadge': ('store',),
-    'transferbatch': (), 'moneysnapshot': (), 'user': (), 'dispute': (),
+    'transferbatch': (), 'moneysnapshot': (), 'user': (), 'dispute': (), 'storecoupon': ('store',),
 }
 
 

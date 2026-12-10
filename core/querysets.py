@@ -32,7 +32,7 @@ def reservation_related(queryset, prefix=''):
     """Everything ReservationSerializer reads of a reservation."""
     p = prefix + '__' if prefix else ''
     queryset = queryset.select_related(
-        *([prefix] if prefix else []), p + 'applied_coupon__coupon', p + 'delivery_location')
+        *([prefix] if prefix else []), p + 'applied_coupon__coupon__store', p + 'delivery_location')
     queryset = user_related(queryset, p + 'buyer', p + 'representative', p + 'delivery_location__user')
     return item_related(queryset, p + 'item').prefetch_related(
         p + 'delivery_orders__company', p + 'disputes', p + 'installment_plans__collections')
