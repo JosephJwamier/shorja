@@ -24,7 +24,8 @@ from core.admin_site import enrol_on_server
 from core.monitoring.views import monitoring_view
 from core.inbox import views as inbox_views
 from core.people import views as people_views
-from core.money import views as money_views
+from core import dispatch_views
+from core.money import courier_views, views as money_views
 from core.auth_tokens import PolicyTokenObtainPairSerializer
 from core.throttling import LoginUsernameAddressThrottle, LoginUsernameThrottle
 from rest_framework.throttling import ScopedRateThrottle
@@ -107,6 +108,15 @@ urlpatterns = [
          admin.site.admin_view(money_views.transfers_view), name='admin-money-transfers'),
     path(settings.ADMIN_URL_PATH + 'money/corrections/',
          admin.site.admin_view(money_views.corrections_view), name='admin-money-corrections'),
+    path(settings.ADMIN_URL_PATH + 'money/couriers/',
+         admin.site.admin_view(courier_views.couriers_view), name='admin-money-couriers'),
+    path(settings.ADMIN_URL_PATH + 'money/couriers/<int:pk>/',
+         admin.site.admin_view(courier_views.courier_view), name='admin-money-courier'),
+    # أي شركة تحمل الطلب، ونقله من شركة إلى أخرى (core/services/dispatch).
+    path(settings.ADMIN_URL_PATH + 'delivery/dispatch/',
+         admin.site.admin_view(dispatch_views.dispatch_view), name='admin-dispatch'),
+    path(settings.ADMIN_URL_PATH + 'money/dues/',
+         admin.site.admin_view(money_views.dues_view), name='admin-money-dues'),
     path(settings.ADMIN_URL_PATH + 'money/month/',
          admin.site.admin_view(money_views.month_view), name='admin-money-month'),
     path(settings.ADMIN_URL_PATH + 'log/',

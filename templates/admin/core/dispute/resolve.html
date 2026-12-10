@@ -1,5 +1,5 @@
 {% extends "admin/base_site.html" %}
-{% load i18n %}
+{% load i18n l10n admin_money %}
 
 {% block content %}
 <div class="flex flex-col gap-6 max-w-4xl">
@@ -101,32 +101,92 @@
 
     {% if dispute.status == 'resolved' or dispute.status == 'closed' %}
       <p class="text-sm text-font-subtle-light dark:text-font-subtle-dark">
-        هذا النزاع محسوم بالفعل ({{ dispute.get_resolution_action_display }}) بتاريخ {{ dispute.resolved_at }}.
+        هذا النزاع محسوم بالفعل ({{ dispute.get_resolution_action_display }}{% if dispute.refund_amount %}: {{ dispute.refund_amount|iqd }} د.ع{% endif %}) بتاريخ {{ dispute.resolved_at }}.
       </p>
+      {% if dispute.outbound_payer or dispute.return_payer %}
+      <p class="text-sm mt-2">
+        {% if dispute.outbound_payer %}أجرة التوصيل إلى الزبون على {{ dispute.get_outbound_payer_display }}.{% endif %}
+        {% if dispute.return_payer %}أجرة الإرجاع إلى البائع على {{ dispute.get_return_payer_display }}.{% endif %}
+      </p>
+      {% endif %}
+      {% for due in dues %}
+      <p class="text-sm mt-2">{{ due.trip }} على {{ due.user }}: {% if due.waived %}أُسقط عنه {{ due.waived|iqd }} د.ع.{% elif due.settled_at %}دفع {{ due.amount|iqd }} د.ع{% if due.cash == due.amount %} نقداً للشركة{% endif %}.{% else %}بقي عليه لشركة التوصيل <b>{{ due.left|iqd }} د.ع</b>.{% endif %}</p>
+      {% endfor %}
       {% if dispute.resolution %}<p class="text-sm mt-2">{{ dispute.resolution }}</p>{% endif %}
     {% else %}
       <form method="post" onsubmit="return confirm('تأكيد اتخاذ هذا القرار؟ سيُحرّك أموالًا فورًا ولا يمكن التراجع عنه من هنا.');">
         {% csrf_token %}
         <div class="flex flex-col gap-4">
           <div>
-            <label class="block text-sm font-medium mb-2" for="resolution_action">الإجراء</label>
+            <label class="block text-sm font-medium mb-2" for="resolution_action">{% if trips %}كم يعود للزبون من ماله؟{% else %}الإجراء{% endif %}</label>
             <select name="resolution_action" id="resolution_action" required
                     class="w-full rounded-default border border-base-200 dark:border-base-700 bg-base-50 dark:bg-base-900 px-3 py-2 text-sm">
-              <option value="">اختر إجراءً</option>
+              <option value="">اختر</option>
               {% for value, label in resolution_choices %}
-                <option value="{{ value }}">{{ label }}</option>
+                <option value="{{ value }}" {% if posted.resolution_action == value %}selected{% endif %}>{{ label }}</option>
               {% endfor %}
             </select>
+            {% if untaken %}<p class="text-xs mt-2 text-font-subtle-light dark:text-font-subtle-dark">لم يستلم الزبون هذا الطلب، فالبضاعة تعود إلى البائع في كل الأحوال.</p>{% endif %}
           </div>
           <div id="partial-amount-field" class="hidden">
-            <label class="block text-sm font-medium mb-2" for="partial_refund_amount">مبلغ الاسترداد الجزئي</label>
-            <input type="number" step="0.01" min="0" name="partial_refund_amount" id="partial_refund_amount"
-                   class="w-full rounded-default border border-base-200 dark:border-base-700 bg-base-50 dark:bg-base-900 px-3 py-2 text-sm">
+            <div class="mb-4">
+              <label class="block text-sm font-medium mb-2" for="partial_refund_amount">المبلغ الذي يعود للزبون (د.ع)</label>
+              <input type="number" step="0.01" min="0" name="partial_refund_amount" id="partial_refund_amount" value="{{ posted.partial_refund_amount }}"
+                     class="w-full rounded-default border border-base-200 dark:border-base-700 bg-base-50 dark:bg-base-900 px-3 py-2 text-sm">
+            </div>
+            {% if trips and not untaken %}
+            <fieldset class="text-sm">
+              <legend class="font-medium mb-1">أين تبقى البضاعة؟</legend>
+              <label class="inline-block" style="margin-inline-end:1.5rem"><input type="radio" name="goods_back" value="no" {% if posted.goods_back != 'yes' %}checked{% endif %}> عند الزبون</label>
+              <label class="inline-block"><input type="radio" name="goods_back" value="yes" {% if posted.goods_back == 'yes' %}checked{% endif %}> تعود إلى البائع</label>
+            </fieldset>
+            {% endif %}
           </div>
+          {% if trips %}
+          {# --- what each side ends with (services/trip_terms.py) --- #}
+          <div id="ruling" data-paid="{{ trips.paid|unlocalize }}" data-cash="{{ trips.cash|unlocalize }}"
+               data-outbound="{{ trips.outbound|unlocalize }}" data-back="{{ trips.back|unlocalize }}"
+               data-deposit="{{ reservation.deposit_amount|unlocalize }}" data-untaken="{{ untaken|yesno:'1,' }}" data-home="{{ goods_home|yesno:'1,' }}">
+            <div id="trips-field" class="hidden rounded-default border border-base-200 dark:border-base-700 p-4">
+              {% if trips.outbound or trips.back or trips.cash %}
+              <p class="text-sm mb-3">تعود البضاعة إلى البائع، وشركة التوصيل تأخذ أجرتها عن كل رحلة. اختر من يدفعها. ما على الزبون يُقتطع مما يعود إليه من ماله، ولا يُؤخذ منه غيره. وما على البائع يأخذه منه السائق نقداً حين يعيد إليه البضاعة. لا تدفع المنصة شيئاً.</p>
+              {% if trips.cash %}
+              <fieldset class="text-sm mb-3">
+                <legend class="font-medium mb-1">سجّلت الشركة وصول الطلب ولم يؤكّد الزبون استلامه. هل دفع لها {{ trips.cash|iqd }} د.ع عند الباب؟</legend>
+                <label class="inline-block" style="margin-inline-end:1.5rem"><input type="radio" name="cash_taken" value="yes" data-needed {% if posted.cash_taken == 'yes' %}checked{% endif %}> نعم، دفع</label>
+                <label class="inline-block"><input type="radio" name="cash_taken" value="no" data-needed {% if posted.cash_taken == 'no' %}checked{% endif %}> لا، لم يدفع</label>
+              </fieldset>
+              {% endif %}
+              {% if trips.outbound %}
+              <fieldset class="text-sm mb-3">
+                <legend class="font-medium mb-1">التوصيل إلى الزبون، {{ trips.outbound|iqd }} د.ع. من يدفعه؟</legend>
+                {% for value, label in payers %}<label class="inline-block" style="margin-inline-end:1.5rem"><input type="radio" name="outbound_payer" value="{{ value }}" data-needed {% if posted.outbound_payer == value %}checked{% endif %}> {{ label }}</label>{% endfor %}
+              </fieldset>
+              {% endif %}
+              {% if trips.back %}
+              <fieldset class="text-sm">
+                <legend class="font-medium mb-1">الإرجاع إلى البائع، {{ trips.back|iqd }} د.ع. من يدفعه؟</legend>
+                {% for value, label in payers %}<label class="inline-block" style="margin-inline-end:1.5rem"><input type="radio" name="return_payer" value="{{ value }}" data-needed {% if posted.return_payer == value %}checked{% endif %}> {{ label }}</label>{% endfor %}
+              </fieldset>
+              {% endif %}
+              {% else %}
+              <p class="text-sm">لا رحلة توصيل في هذا الطلب، فلا أجرة على أحد.</p>
+              {% endif %}
+            </div>
+            {% if baseless %}
+            <p id="baseless-note" class="hidden text-sm">العربون للبائع.
+              {% if baseless.company %}وشركة التوصيل تأخذ {{ baseless.company|iqd }} د.ع مما دفعه الزبون.
+              {% elif baseless.bearer == 'seller' %}وأجرة التوصيل على البائع، يأخذها منه السائق نقداً، حسب شرط هذه الشركة.
+              {% else %}وشركة التوصيل تتحمّل أجرتها.{% endif %}
+              <b>يعود للزبون {{ baseless.buyer|iqd }} د.ع، وللبائع {{ baseless.seller|iqd }} د.ع.</b></p>
+            {% endif %}
+            <p id="trips-sum" class="text-sm font-semibold mt-3" aria-live="polite"></p>
+          </div>
+          {% endif %}
           <div>
             <label class="block text-sm font-medium mb-2" for="resolution">تفاصيل القرار (تُعرض للطرفين)</label>
             <textarea name="resolution" id="resolution" rows="3"
-                      class="w-full rounded-default border border-base-200 dark:border-base-700 bg-base-50 dark:bg-base-900 px-3 py-2 text-sm"></textarea>
+                      class="w-full rounded-default border border-base-200 dark:border-base-700 bg-base-50 dark:bg-base-900 px-3 py-2 text-sm">{{ posted.resolution }}</textarea>
           </div>
           <div>
             <label class="block text-sm font-medium mb-2" for="admin_notes">ملاحظات داخلية</label>
@@ -144,8 +204,62 @@
         (function () {
           var select = document.getElementById('resolution_action');
           var field = document.getElementById('partial-amount-field');
-          function sync() { field.classList.toggle('hidden', select.value !== 'partial_refund'); }
+          var amount = document.getElementById('partial_refund_amount');
+          var ruling = document.getElementById('ruling');
+          var trips = document.getElementById('trips-field');
+          var note = document.getElementById('baseless-note');
+          var sum = document.getElementById('trips-sum');
+          function iqd(n) { return Math.round(n).toLocaleString('en-US') + ' د.ع'; }
+          function chosen(name) { var c = document.querySelector('[name=' + name + ']:checked'); return c && c.value; }
+          function baseless() { return !!ruling.dataset.untaken && select.value === 'refund_less_deposit'; }
+          function goodsBack() {
+            return select.value === 'refund_buyer' || select.value === 'refund_less_deposit'
+              || (select.value === 'partial_refund' && (!!ruling.dataset.untaken || chosen('goods_back') === 'yes'));
+          }
+          // What the choice does to each side, as services/trip_terms.refund_by_ruling
+          // will. Empty until every question is answered.
+          function tally() {
+            var d = ruling.dataset, buyer = 0, seller = 0, paid = Number(d.paid), keeps = 0;
+            if (Number(d.cash)) {
+              if (!chosen('cash_taken')) return '';
+              if (chosen('cash_taken') === 'yes') paid += Number(d.cash);
+            }
+            if (select.value === 'refund_less_deposit') keeps = Math.min(Number(d.deposit), paid);
+            if (select.value === 'partial_refund') {
+              if (!Number(amount.value)) return '';
+              keeps = paid - Number(amount.value);
+              if (keeps < 0) return 'دفع الزبون ' + iqd(paid) + ' فقط، فلا يعود إليه أكثر منها.';
+            }
+            var legs = [['outbound_payer', Number(d.outbound)], ['return_payer', Number(d.back)]];
+            for (var i = 0; i < legs.length; i++) {
+              if (!legs[i][1]) continue;
+              var who = chosen(legs[i][0]);
+              if (!who) return '';
+              if (who === 'buyer') buyer += legs[i][1]; else seller += legs[i][1];
+            }
+            var back = paid - keeps - buyer;
+            if (back < 0) return 'لا يُؤخذ من الزبون أكثر مما يعود إليه من ماله (' + iqd(paid - keeps) + ')، وقد وضعت عليه أجرة ' + iqd(buyer) + ': اجعل إحدى الرحلتين أو كلتيهما على البائع.';
+            var text = 'دفع الزبون ' + iqd(paid) + '، ويعود إليه ' + iqd(back) + '.';
+            if (keeps) text += ' وللبائع ' + iqd(keeps) + '.';
+            if (seller) text += d.home ? ' وعلى البائع ' + iqd(seller) + ' للتوصيل: عادت إليه البضاعة، فتُؤخذ من محفظته.'
+              : ' ويأخذ السائق من البائع ' + iqd(seller) + ' نقداً حين يعيد إليه البضاعة.';
+            return text;
+          }
+          function sync() {
+            var partial = select.value === 'partial_refund';
+            field.classList.toggle('hidden', !partial);
+            amount.required = partial;
+            if (!ruling) return;
+            var on = goodsBack() && !baseless();
+            trips.classList.toggle('hidden', !on);
+            trips.querySelectorAll('[data-needed]').forEach(function (input) { input.required = on; input.disabled = !on; });
+            if (note) note.classList.toggle('hidden', !baseless());
+            sum.textContent = on ? tally()
+              : partial && Number(amount.value) ? 'يعود للزبون ' + iqd(Number(amount.value)) + ' وتبقى البضاعة معه، ويُحرَّر الباقي للبائع.' : '';
+          }
           select.addEventListener('change', sync);
+          amount.addEventListener('input', sync);
+          select.form.addEventListener('change', sync);
           sync();
         })();
       </script>

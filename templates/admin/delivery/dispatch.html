@@ -1,0 +1,163 @@
+{% extends 'admin/base.html' %}
+{% load admin_money %}
+
+{% comment %}
+توزيع التوصيل (core/services/dispatch.py): كيف تُوزَّع الطلبات الجديدة على
+الشركات، ونقل المفتوح منها من شركة إلى أخرى.
+{% endcomment %}
+
+{% block title %}توزيع التوصيل | {{ site_title }}{% endblock %}
+{% block extrahead %}{{ block.super }}{% include 'admin/people/_style.html' %}
+<style>.dd-num { width:5.5rem; } .dd-scroll { overflow-x:auto; }</style>{% endblock %}
+{% block branding %}{% include "unfold/helpers/site_branding.html" %}{% endblock %}
+
+{% block content %}
+{% with card="pp-card border border-base-200 dark:border-base-700 bg-white dark:bg-base-800 p-5" sub="text-xs text-font-subtle-light dark:text-font-subtle-dark" %}
+<div class="flex flex-col gap-6">
+
+  {% for r in stranded %}
+  <div class="{{ card }}">
+    <span class="pp-red">«{{ r.company.name }}» موقوفة ومعها {{ r.stranded|orders_ar }}.</span>
+    لا ترى طلباتها ولا تستطيع إكمالها. <a class="text-primary-600" href="?company={{ r.company.pk }}#move">انقلها إلى شركة أخرى</a>.
+  </div>
+  {% endfor %}
+
+  {# ------------------------------------------------------ new orders #}
+  <form method="post" class="{{ card }}">
+    {% csrf_token %}<input type="hidden" name="do" value="share_out">
+    <div class="flex items-start justify-between gap-3 flex-wrap">
+      <div>
+        <h1 class="text-lg font-semibold">الطلبات الجديدة: لمن تذهب؟</h1>
+        <p class="{{ sub }} mt-1">تُختار الشركة حين يدفع الزبون، لأنه يدفع تعرفتها. ولا تُسأل إلا شركة تستلم طلبات جديدة وتخدم المحافظتين ولم يمتلئ يومها.</p>
+      </div>
+      {% if can_add %}<a class="pp-btn pp-plain" href="{% url 'admin:core_deliverycompany_add' %}">أضف شركة توصيل</a>{% endif %}
+    </div>
+
+    <fieldset class="text-sm my-4" {% if not can_share_out %}disabled{% endif %}>
+      {% for value, label in methods %}
+      <label class="block mb-1"><input type="radio" name="method" value="{{ value }}" {% if settings.method == value %}checked{% endif %}> {{ label }}</label>
+      {% endfor %}
+    </fieldset>
+
+    {% if rows %}
+    <div class="dd-scroll">
+    <table class="pp-table">
+      <tr><th>الشركة</th><th>تستلم الجديد</th><th>الترتيب</th><th>الحصة</th><th>أقصى رحلات في اليوم</th>
+        <th>خرج اليوم</th><th>مفتوحة الآن</th><th>منذ {{ since|date:"j/n" }}</th><th>تخدم</th><th>المرفوض والراجع</th></tr>
+      {% for r in rows %}{% with c=r.company %}
+      <tr>
+        <td>{% if can_share_out %}<a class="text-primary-600 font-semibold" href="{% url 'admin:core_deliverycompany_change' c.pk %}">{{ c.name }}</a>{% else %}<b>{{ c.name }}</b>{% endif %}
+          {% if not c.is_active %}<span class="pp-chip pp-chip-red">موقوفة</span>{% endif %}</td>
+        {% if c.is_active %}
+        <td><input type="checkbox" name="accepts_new_{{ c.pk }}" value="1" aria-label="{{ c.name }} تستلم طلبات جديدة" {% if c.accepts_new %}checked{% endif %} {% if not can_share_out %}disabled{% endif %}></td>
+        <td><input class="pp-input pp-num dd-num" type="number" min="1" name="priority_{{ c.pk }}" value="{{ c.priority }}" aria-label="ترتيب {{ c.name }}" required {% if not can_share_out %}disabled{% endif %}></td>
+        <td><input class="pp-input pp-num dd-num" type="number" min="1" max="100" name="share_{{ c.pk }}" value="{{ c.share }}" aria-label="حصة {{ c.name }}" required {% if not can_share_out %}disabled{% endif %}>
+          {% if c.accepts_new and settings.method != 'priority' %}<div class="{{ sub }}">{{ r.share_percent }}%</div>{% endif %}</td>
+        <td><input class="pp-input pp-num dd-num" type="number" min="1" name="daily_capacity_{{ c.pk }}" value="{{ c.daily_capacity|default_if_none:'' }}" placeholder="بلا حدّ" aria-label="أقصى رحلات {{ c.name }} في اليوم" {% if not can_share_out %}disabled{% endif %}></td>
+        {% else %}<td>—</td><td>—</td><td>—</td><td>—</td>{% endif %}
+        <td class="pp-num">{{ r.today }}{% if r.full %} <span class="pp-chip pp-chip-red">امتلأ يومها</span>{% endif %}</td>
+        <td class="pp-num">{{ r.open }}{% if r.waiting %}<div class="{{ sub }}">و{{ r.waiting }} لم يرسلها البائع</div>{% endif %}</td>
+        <td class="pp-num">{{ r.lately }} <span class="{{ sub }}">({{ r.lately_percent }}%)</span></td>
+        <td>{% if c.governorates %}{{ c.governorates|join:'، ' }}{% else %}كل العراق{% endif %}</td>
+        <td>المرفوض: {{ c.get_refused_bearer_display }}<div class="{{ sub }}">الإرجاع بنزاع: {{ c.return_percent|floatformat:"-2" }}% من الأجرة، على من تختارونه في النزاع</div></td>
+      </tr>
+      {% endwith %}{% endfor %}
+    </table>
+    </div>
+    {% if can_share_out %}<button class="pp-btn pp-primary mt-4">احفظ التوزيع</button>{% endif %}
+    {% else %}<p class="{{ sub }}">لا شركات توصيل بعد. ما لم تُضف شركة يُباع كل شيء بدفع الثمن كاملاً ويسلّمه البائع بيده.</p>{% endif %}
+    {% if uncovered %}<p class="text-sm mt-3"><span class="pp-red">لا شركة تخدم:</span> {{ uncovered|join:'، ' }}. طلباتها تذهب إلى الأولى بالترتيب.</p>{% endif %}
+  </form>
+
+  {# ---------------------------------------------------------- moving #}
+  <div class="{{ card }}" id="move">
+    <h2 class="text-sm font-semibold">نقل الطلبات المفتوحة</h2>
+    <p class="{{ sub }} mt-1 mb-3">أجرة الزبون لا تتغيّر. وعمولة المنصة وشرط المرفوض والراجع يصيران شرط الشركة الجديدة. والطلبات المجمّعة في رحلة واحدة تنتقل معاً.</p>
+    <form method="get" action="#move" class="flex gap-2 flex-wrap items-end mb-4">
+      <label class="text-sm">الشركة
+        <select class="pp-input" name="company"><option value="">الكل</option>
+          {% for r in rows %}<option value="{{ r.company.pk }}" {% if company_filter == r.company.pk|stringformat:"d" %}selected{% endif %}>{{ r.company.name }} ({{ r.open }})</option>{% endfor %}
+        </select></label>
+      <label class="text-sm">الحالة
+        <select class="pp-input" name="status"><option value="">الكل</option>
+          {% for value, label in statuses %}<option value="{{ value }}" {% if status_filter == value %}selected{% endif %}>{{ label }}</option>{% endfor %}
+        </select></label>
+      <button class="pp-btn pp-plain">اعرض</button>
+      {% if chosen %}<a class="pp-btn pp-plain" href="{% url 'admin-dispatch' %}#move">ألغِ التحديد واعرض الكل</a>{% endif %}
+    </form>
+
+    {% if ended > 0 %}<p class="text-sm mb-3">لا يُنقل ما انتهى أو وصل إلى الزبون: {{ ended|orders_ar }} مما حدّدته.</p>{% endif %}
+    {% if trips %}
+    <form method="post" id="move-form">
+      {% csrf_token %}
+      <input type="hidden" name="company" value="{{ company_filter }}"><input type="hidden" name="status" value="{{ status_filter }}">
+      <div class="dd-scroll">
+      <table class="pp-table">
+        <tr><th>{% if can_transfer %}<input type="checkbox" id="pick-all" aria-label="تحديد الكل">{% endif %}</th>
+          <th>الطلب</th><th>الشركة</th><th>الحالة</th><th>من</th><th>إلى</th><th>الأجرة</th><th>نقد الزبون</th><th>أُسند منذ</th></tr>
+        {% for t in trips %}{% with o=t.first %}
+        <tr>
+          <td>{% if can_transfer %}<input type="checkbox" class="pick" name="order" value="{{ o.pk }}" aria-label="طلب {{ o.pk }}" {% if chosen %}checked{% endif %}>{% endif %}</td>
+          <td>{% for order in t.orders %}<div><a class="text-primary-600" href="{% url 'admin:core_deliveryorder_change' order.pk %}">#{{ order.pk }}</a> {{ order.item_summary }}</div>{% endfor %}
+            {% if t.orders|length > 1 %}<span class="pp-chip">رحلة واحدة: {{ t.orders|length|orders_ar }}</span>{% endif %}
+            {% if o.direction == 'return' %}<span class="pp-chip">إرجاع إلى البائع</span>{% endif %}</td>
+          <td>{{ o.company|default:"—" }}</td>
+          <td>{% if o.status == 'picked_up' %}البضاعة معها{% else %}لم تستلمها بعد{% endif %}</td>
+          <td>{{ o.from_governorate|default:"—" }}<div class="{{ sub }}">{{ o.from_name }}</div></td>
+          <td>{{ t.to_governorate|default:"—" }}<div class="{{ sub }}">{{ o.to_name }}</div></td>
+          <td class="pp-num">{{ t.fee|iqd }}</td><td class="pp-num">{% if t.cash %}{{ t.cash|iqd }}{% else %}—{% endif %}</td>
+          <td>{{ o.assigned_at|timesince }}</td>
+        </tr>
+        {% endwith %}{% endfor %}
+      </table>
+      </div>
+      {% if orders_total > rows_limit %}<p class="{{ sub }} mt-2">يُعرض أقدم {{ rows_limit }} طلب من {{ orders_total }}.</p>{% endif %}
+
+      {% if can_transfer %}
+      <div class="grid grid-cols-1 lg:grid-cols-2 gap-3 mt-4">
+        <label class="text-sm">انقل المحدّد إلى
+          <select class="pp-input" name="to" required><option value="">اختر الشركة</option>
+            {% for c in targets %}<option value="{{ c.pk }}">{{ c.name }}{% if not c.accepts_new %} (لا تستلم الجديد){% endif %}</option>{% endfor %}
+          </select></label>
+        <label class="text-sm">السبب (يصل إلى الشركة التي نُقل منها)
+          <input class="pp-input" name="reason" maxlength="300" required placeholder="مثال: عدد الطلبات اليوم أكبر من طاقتكم"></label>
+        <label class="text-sm lg:col-span-2"><input type="checkbox" name="goods_moved" value="1"> الشركة القديمة سلّمت بضاعة الطلبات التي استلمتها إلى الشركة الجديدة (بلا هذا يُنقل ما لم تستلمه بعد وحده)</label>
+        <div><button class="pp-btn pp-primary" id="move-button">انقل</button></div>
+      </div>
+      {% endif %}
+    </form>
+    <script>
+      (function () {
+        const all = document.getElementById('pick-all'), form = document.getElementById('move-form');
+        if (!all) return;
+        const picks = [...form.querySelectorAll('.pick')];
+        all.addEventListener('change', () => picks.forEach((p) => { p.checked = all.checked; }));
+        form.addEventListener('submit', (e) => {
+          const n = picks.filter((p) => p.checked).length;
+          const to = form.elements.to.selectedOptions[0].textContent.trim();
+          if (!n) { e.preventDefault(); alert('اختر الطلبات التي تنقلها.'); return; }
+          if (!confirm('نقل ' + (n === 1 ? 'رحلة واحدة' : n === 2 ? 'رحلتين' : n <= 10 ? n + ' رحلات' : n + ' رحلة') + ' إلى «' + to + '»؟')) e.preventDefault();
+        });
+      })();
+    </script>
+    {% elif not chosen %}<p class="{{ sub }}">لا طلبات مفتوحة هنا.</p>{% endif %}
+  </div>
+
+  {% if recent %}
+  <div class="{{ card }}">
+    <h2 class="text-sm font-semibold mb-3">آخر ما نُقل</h2>
+    <div class="dd-scroll">
+    <table class="pp-table">
+      <tr><th>الطلب</th><th>من</th><th>إلى</th><th>السبب</th><th>نقله</th><th>منذ</th></tr>
+      {% for m in recent %}
+      <tr><td>#{{ m.order_id }} {{ m.order.item_summary }}{% if m.with_goods %} <span class="pp-chip">مع البضاعة</span>{% endif %}</td>
+        <td>{{ m.from_company|default:"—" }}</td><td>{{ m.to_company }}</td><td>{{ m.reason }}</td>
+        <td>{{ m.moved_by|default:"—" }}</td><td>{{ m.created_at|timesince }}</td></tr>
+      {% endfor %}
+    </table>
+    </div>
+  </div>
+  {% endif %}
+</div>
+{% endwith %}
+{% endblock %}

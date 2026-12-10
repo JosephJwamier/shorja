@@ -30,6 +30,7 @@ def _opens(viewer, model):
 def money(person):
     """Balance, what may leave now and why the rest may not, and what is on its way."""
     from core.models import Wallet, WithdrawalRequest
+    from core.money import dues
     from core.services.wallet_activity import escrow_summary
     from core.services.withdrawals import not_withdrawable, withdrawal_refusal
 
@@ -46,9 +47,10 @@ def money(person):
         'held_count': pending.count(),
         'available': available,
         'withdrawable': max(available - locked, Decimal('0')),
-        'locked': locked,
+        'locked': min(locked, available),
         'locked_why': why,
         'refusal': withdrawal_refusal(person),
+        'due': dues.owed(person),
         'paid_waiting': escrow['paid_waiting'],
         'earnings_waiting': escrow['earnings_waiting'],
         'commissions_waiting': escrow['commissions_waiting'],
@@ -134,6 +136,8 @@ def person_context(viewer, person):
     from core.money.corrections import can_write
     ctx['correction_link'] = (reverse('admin-money-corrections') + f'?person={person.pk}'
                               if can_write(viewer) and viewer.pk != person.pk else '')
+    ctx['due_link'] = (reverse('admin-money-dues') + f'?person={person.pk}'
+                       if viewer.has_perm('core.view_moneysnapshot') else '')
     ctx['links'] = _person_links(viewer, person)
     ctx['can_act'] = can_act_on(viewer, person)
     return ctx

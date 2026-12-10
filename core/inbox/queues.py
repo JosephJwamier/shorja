@@ -87,6 +87,10 @@ SHAPES = {
         lambda o: f'{o.item_summary}: عند {_company(o)} في الطريق إلى {o.to_name}',
         ('company', 'reservation__buyer'), watch=True, icon='local_shipping',
         person=lambda o: o.reservation.buyer),
+    'deliveries_stranded': Shape(
+        lambda o: f'{o.item_summary}: عند {_company(o)} وهي موقوفة. انقله إلى شركة أخرى',
+        ('company',), icon='alt_route', link=lambda o: reverse('admin-dispatch') + f'?ids={o.pk}#move',
+        visible=lambda user: user.is_active and user.has_perm('core.change_deliveryorder')),
     'abroad_late': Shape(
         lambda r: f'«{r.item.title}» لم يصل من الخارج — المشتري {r.buyer}',
         ('item', 'buyer'), watch=True, icon='flight_land', person=lambda r: r.buyer),
@@ -100,7 +104,25 @@ SHAPES = {
         lambda s: f'فرق {_money(s.difference)} بين البنك والدفاتر يوم {s.day:%Y-%m-%d}',
         icon='account_balance',
         link=lambda s: reverse('admin-money-day') + f'?day={s.day:%Y-%m-%d}'),
+    # The delivery companies' accounts (core/money/couriers.py): finance's.
+    'courier_entries': Shape(
+        lambda e: f'{e.get_kind_display()} {_money(e.amount)} — {e.company}، سجّلها {e.settled_by}',
+        ('company', 'settled_by'), icon='local_shipping', link=lambda e: _courier_page(e),
+        visible=lambda user: user.is_active and user.has_perm('core.add_cashsettlement')),
+    'courier_disputes': Shape(
+        lambda e: f'{e.company} تعترض على {e.get_kind_display()} {_money(e.amount)}: {e.company_note}',
+        ('company',), icon='report', link=lambda e: _courier_page(e),
+        visible=lambda user: user.is_active and user.has_perm('core.add_cashsettlement')),
+    'courier_cash': Shape(
+        lambda c: f'{c.name}: عليها {_money(c.outstanding_cash_liability())} نقداً لم تسلّمه',
+        watch=True, icon='payments',
+        link=lambda c: reverse('admin-money-courier', args=[c.pk]),
+        visible=lambda user: user.is_active and user.has_perm('core.view_cashsettlement')),
 }
+
+
+def _courier_page(entry):
+    return reverse('admin-money-courier', args=[entry.company_id]) + '#entries'
 
 
 @dataclass(frozen=True)

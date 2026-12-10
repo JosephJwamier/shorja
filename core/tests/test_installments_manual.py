@@ -618,7 +618,7 @@ def test_sold_out_rejects_and_tells_the_buyer(staff):
     variant = reservation.stock_variant
     variant.quantity = 0
     variant.save(update_fields=['quantity'])
-    with patch('core.notifications.notify_push') as push,             patch('django.db.transaction.on_commit', side_effect=lambda f: f()):
+    with patch('core.notifications.notify_push') as push,             patch('django.db.transaction.on_commit', side_effect=lambda f, **_: f()):
         assert hold_stock(plan.pk, reviewed_by=staff) == 'sold_out'
     plan.refresh_from_db()
     assert plan.state == InstallmentPlan.STATE_REJECTED

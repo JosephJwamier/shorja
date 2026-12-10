@@ -564,7 +564,7 @@ def _links(user):
 
 def test_finance_sees_the_money_pages_and_support_does_not():
     pages = [reverse(n) for n in ('admin-money-day', 'admin-money-transfers',
-                                  'admin-money-corrections', 'admin-money-month')]
+                                  'admin-money-corrections', 'admin-money-month', 'admin-money-dues')]
     finance = _links(staff('m_nav'))
     assert all(page in finance for page in pages)
     assert reverse('admin-money-log') not in finance

@@ -1521,7 +1521,8 @@ class ReservationSerializer(serializers.ModelSerializer):
         delivery_order = _latest_leg(obj)
         if not delivery_order:
             return None
-        return DeliveryOrderSerializer(delivery_order).data
+        # With the context: what the seller owes the courier is not the buyer's to see.
+        return DeliveryOrderSerializer(delivery_order, context=self.context).data
 
     def get_can_send_to_delivery(self, obj):
         """Mirrors ReservationViewSet.send_to_delivery's eligibility rules —
@@ -1690,8 +1691,8 @@ class DisputeSerializer(serializers.ModelSerializer):
         fields = [
             'id', 'item', 'reservation', 'complainant', 'defendant',
             'title', 'description', 'reason', 'status', 'admin_notes',
-            'resolution', 'resolution_action', 'created_at', 'resolved_at',
-            'can_resolve', 'replies', 'can_reply',
+            'resolution', 'resolution_action', 'goods_back', 'refund_amount', 'outbound_payer', 'return_payer',
+            'created_at', 'resolved_at', 'can_resolve', 'replies', 'can_reply',
         ]
         # Output only: the decision and the admin's notes are written by
         # DisputeViewSet.resolve, never by either party.
@@ -1744,19 +1745,50 @@ class DeliveryOrderSerializer(serializers.ModelSerializer):
             # it nets its own share out of the collected cash, so showing
             # only the gross cash_to_collect would misstate both.
             'platform_commission_amount', 'company_fee_share', 'cash_due_to_platform',
-            'failure_reason',
+            'collect_from_seller', 'failure_reason', 'fee_kept_on_refusal', 'company_name',
             'assigned_at', 'picked_up_at', 'delivered_at', 'confirmed_at', 'refused_at',
         ]
         read_only_fields = fields
 
     company_fee_share = serializers.SerializerMethodField()
+    fee_kept_on_refusal = serializers.SerializerMethodField()
+    collect_from_seller = serializers.SerializerMethodField()
+    # Whose courier comes, now that there may be several companies.
+    company_name = serializers.CharField(source='company.name', read_only=True, default='')
+
+    def get_collect_from_seller(self, obj):
+        """On goods coming back: what the courier should take from the seller
+        when handing them over, as their wallet did not cover the trips
+        (core/money/dues.py). Not the buyer's to see."""
+        if obj.direction != 'return' or obj.status not in ('picked_up', 'delivered'):
+            return '0.00'
+        request = self.context.get('request')
+        if request is not None and request.user == obj.reservation.buyer:
+            return '0.00'
+        from .money import dues
+        return str(dues.total(dues.at_handover(obj)))
+
+    @staticmethod
+    def get_fee_kept_on_refusal(obj):
+        """What refusing with no complaint costs a buyer who prepaid, beside
+        the deposit: the app says it before they refuse. Nothing unless the
+        company's terms put its trip on the buyer, and nothing with a deposit
+        only, where the trip comes out of the deposit itself."""
+        from .services.trip_terms import kept_on_refusal
+        return '0.00' if obj.reservation.is_deposit_only else str(kept_on_refusal(obj))
 
     @staticmethod
     def get_company_fee_share(obj):
         """The company's own earnings for this trip: the gross fee minus
         الشورجة's frozen cut. On COD this is what it keeps out of the cash
         on the spot; on a prepaid order it is credited to its wallet when
-        the sale is released."""
+        the sale is released. A trip back earns only when a dispute sent the
+        goods: its fee waits (trip_held) until they reach the seller."""
+        if obj.direction == 'return':
+            if obj.trip_paid is not None:
+                return str(obj.trip_paid)
+            from .services.trip_terms import after_cut
+            return str(after_cut(obj, obj.trip_held or Decimal('0.00')))
         return str(obj.delivery_fee - obj.platform_commission_amount)
 
     @staticmethod
@@ -1830,8 +1862,9 @@ class ResolveDisputeSerializer(serializers.Serializer):
     resolution_action = serializers.ChoiceField(
         choices=[
             ('refund_buyer', 'Refund to Buyer'),
-            ('pay_seller', 'Pay Seller'),
+            ('refund_less_deposit', 'Refund Less the Deposit'),
             ('partial_refund', 'Partial Refund'),
+            ('pay_seller', 'Pay Seller'),
             ('no_action', 'No Action'),
         ]
     )
@@ -1842,6 +1875,14 @@ class ResolveDisputeSerializer(serializers.Serializer):
         required=False,
         allow_null=True
     )
+    # partial_refund: whether the goods go back to the seller.
+    goods_back = serializers.BooleanField(required=False, default=False)
+    # The goods go back: who pays the delivery company for each trip, and
+    # whether cash changed hands at the door (services.disputes.resolve_dispute
+    # says which of them the order needs).
+    outbound_payer = serializers.ChoiceField(choices=Dispute.PAYER_CHOICES, required=False, allow_blank=True, default='')
+    return_payer = serializers.ChoiceField(choices=Dispute.PAYER_CHOICES, required=False, allow_blank=True, default='')
+    cash_taken = serializers.BooleanField(required=False, allow_null=True, default=None)
 
     def validate(self, data):
         if data.get('resolution_action') == 'partial_refund':
@@ -3974,10 +4015,26 @@ from .models import Wallet, DepositRequest, WithdrawalRequest
 class WalletSerializer(serializers.ModelSerializer):
     available_balance = serializers.DecimalField(max_digits=14, decimal_places=2, read_only=True)
     withdrawable_balance = serializers.SerializerMethodField()
+    # Delivery fees they have yet to pay: in cash to the company, or out of
+    # their next top-up or sale.
+    trip_due = serializers.SerializerMethodField()
 
     class Meta:
         model = Wallet
-        fields = ['balance', 'held_balance', 'available_balance', 'withdrawable_balance', 'updated_at']
+        fields = ['balance', 'held_balance', 'available_balance', 'withdrawable_balance',
+                  'trip_due', 'withdrawal_fee', 'updated_at']
+
+    # Qi Card's fee on a withdrawal, for the app to show before it is asked for.
+    withdrawal_fee = serializers.SerializerMethodField()
+
+    def get_withdrawal_fee(self, obj):
+        from .money.models import WithdrawalFee
+        rates = WithdrawalFee.current()
+        return {'fixed': str(rates.fixed), 'percent': str(rates.percent)}
+
+    def get_trip_due(self, obj):
+        from .money import dues
+        return str(dues.owed(obj.user))
 
     def get_withdrawable_balance(self, obj):
         from .services.withdrawals import withdrawable_balance
@@ -3999,6 +4056,8 @@ class WithdrawalCreateSerializer(serializers.Serializer):
     amount = serializers.DecimalField(max_digits=14, decimal_places=2)
     account_number = serializers.CharField(max_length=40, write_only=True)
     holder_name = serializers.CharField(max_length=120)
+    # The fee the app showed them. Absent from versions that show none.
+    fee = serializers.DecimalField(max_digits=12, decimal_places=2, required=False)
 
     def validate_amount(self, value):
         if value < settings.WITHDRAWAL_MIN:
@@ -4018,8 +4077,10 @@ class WithdrawalRequestSerializer(serializers.ModelSerializer):
 
     class Meta:
         model = WithdrawalRequest
-        fields = ['id', 'username', 'amount', 'status', 'card_last4', 'holder_name',
+        fields = ['id', 'username', 'amount', 'fee', 'net', 'status', 'card_last4', 'holder_name',
                   'admin_notes', 'created_at', 'reviewed_at']
+
+    net = serializers.DecimalField(max_digits=14, decimal_places=2, read_only=True)
 
 
 class NotificationSerializer(serializers.ModelSerializer):

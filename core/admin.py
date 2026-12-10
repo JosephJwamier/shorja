@@ -1,11 +1,12 @@
 from datetime import timedelta
 from decimal import Decimal, InvalidOperation
 
+from django import forms
 from django.contrib import admin, messages
 from django.contrib.admin.helpers import ACTION_CHECKBOX_NAME
 from django.contrib.auth.admin import UserAdmin as DjangoUserAdmin
 from django.core.exceptions import PermissionDenied, ValidationError
-from django.db.models import Count, F, Q, Sum
+from django.db.models import Count, F, Q
 from django.shortcuts import get_object_or_404, redirect
 from django.template.response import TemplateResponse
 from django.urls import path, reverse
@@ -15,6 +16,9 @@ from import_export import resources
 from import_export.admin import ExportActionMixin, ImportExportModelAdmin
 from unfold.admin import ModelAdmin, TabularInline
 from unfold.contrib.import_export.forms import ExportForm, ImportForm, SelectableFieldsExportForm
+from unfold.widgets import (
+    UnfoldAdminCheckboxSelectMultipleWidget, UnfoldAdminPasswordToggleWidget, UnfoldAdminTextInputWidget,
+)
 
 from .models import (
     User, Location, UserStore, Representative,
@@ -31,8 +35,10 @@ from .models import (
     ItemVariant, PaymentIntent, StoreBadge, DeliveryRate, UserBlock, DisputeReply, DisputeImage,
     InstallmentPlan, InstallmentCollection, InstallmentReversal,
     LiveSessionViewer, LiveSessionBan, LiveSessionModerator, UserCategoryAffinity, ListingView,
-    Campaign, CampaignEvent,
+    Campaign, CampaignEvent, DeliveryTransfer,
 )
+from .iraq_governorates import IRAQ_GOVERNORATE_CHOICES
+from .password_rules import password_error
 from .services.disputes import resolve_dispute, DisputeResolutionError
 from .services.withdrawals import (
     approve_withdrawal, first_approve, needs_second_person, reject_withdrawal, WithdrawalReviewError,
@@ -760,7 +766,7 @@ _DISPUTE_BADGE_COLORS = {
 @admin.register(Dispute)
 class DisputeAdmin(ExportActionMixin, ModelAdmin):
     """
-    Resolution (refund_buyer/pay_seller/partial_refund/no_action) only
+    Resolution (Dispute.RESOLUTION_CHOICES) only
     happens through resolve_view below, which calls the same
     resolve_dispute() service the DRF API uses — status/resolution/
     resolution_action stay read-only here so a plain field edit can never
@@ -776,7 +782,9 @@ class DisputeAdmin(ExportActionMixin, ModelAdmin):
     export_form_class = SelectableFieldsExportForm
     readonly_fields = (
         'item', 'reservation', 'complainant', 'defendant', 'title', 'description',
-        'reason', 'status', 'resolution', 'resolution_action', 'created_at', 'resolved_at',
+        'reason', 'status', 'resolution', 'resolution_action', 'goods_back', 'refund_amount',
+        'outbound_payer', 'return_payer',
+        'created_at', 'resolved_at',
     )
 
     def has_add_permission(self, request):
@@ -851,6 +859,10 @@ class DisputeAdmin(ExportActionMixin, ModelAdmin):
                         resolution=resolution_text,
                         admin_notes=admin_notes,
                         partial_refund_amount=partial_refund_amount,
+                        goods_back=request.POST.get('goods_back') == 'yes',
+                        outbound_payer=request.POST.get('outbound_payer', ''),
+                        return_payer=request.POST.get('return_payer', ''),
+                        cash_taken={'yes': True, 'no': False}.get(request.POST.get('cash_taken')),
                     )
                     messages.success(
                         request,
@@ -863,14 +875,50 @@ class DisputeAdmin(ExportActionMixin, ModelAdmin):
                 except ValueError as e:
                     messages.error(request, f'تعذّر تنفيذ التحويل المالي لهذا القرار: {e}')
 
+        # What sending the goods back would cost in trips, for the admin to say
+        # who pays each (services/trip_terms.py), and what each choice leaves
+        # each side.
+        trips = baseless = None
+        untaken = goods_home = False
+        choices = Dispute.RESOLUTION_CHOICES
+        if reservation and dispute.status not in ('resolved', 'closed') and (
+                reservation.status not in ('refunded', 'cancelled')):
+            from .delivery_utils import refusal_split
+            from .services import trip_terms
+            trips = trip_terms.ruled_trips(reservation)
+            outbound = trip_terms.outbound_leg(reservation)
+            untaken = trip_terms.came_back(outbound)
+            back = trip_terms.return_leg(reservation)
+            goods_home = back is not None and back.status == 'delivered'
+            if untaken:
+                to_buyer, to_seller, to_company = refusal_split(reservation)
+                baseless = {'buyer': to_buyer, 'seller': to_seller, 'company': to_company,
+                            'bearer': outbound.trip_bearer}
+                choices = [('refund_buyer', 'كل ما دفعه'),
+                           ('refund_less_deposit', 'رفض بلا سبب: كل ما دفعه إلا العربون'),
+                           ('partial_refund', 'جزء منه')]
+            else:
+                choices = [('refund_buyer', 'كل ما دفعه، وتعود البضاعة إلى البائع'),
+                           ('refund_less_deposit', 'كل ما دفعه إلا العربون، وتعود البضاعة إلى البائع'),
+                           ('partial_refund', 'جزء منه'),
+                           ('pay_seller', 'لا شيء: الثمن للبائع'),
+                           ('no_action', 'لا شيء: لا إجراء')]
+
         context = dict(
             self.admin_site.each_context(request),
             title=f'حسم النزاع #{dispute.id}',
+            trips=trips,
+            untaken=untaken,
+            goods_home=goods_home,
+            baseless=baseless,
+            dues=TripDue.objects.filter(order__reservation=reservation).select_related('user', 'order') if reservation else [],
+            payers=Dispute.PAYER_CHOICES,
+            posted=request.POST,
             dispute=dispute,
             reservation=reservation,
             chat=chat,
             chat_messages=chat_messages,
-            resolution_choices=Dispute.RESOLUTION_CHOICES,
+            resolution_choices=choices,
             opts=self.model._meta,
         )
         return TemplateResponse(request, 'admin/core/dispute/resolve.html', context)
@@ -1368,28 +1416,125 @@ class DeliveryRateInline(TabularInline):
     ordering = ('from_governorate', 'to_governorate', 'package_size')
 
 
+class DeliveryCompanyForm(forms.ModelForm):
+    governorates = forms.MultipleChoiceField(
+        choices=IRAQ_GOVERNORATE_CHOICES, required=False, widget=UnfoldAdminCheckboxSelectMultipleWidget,
+        label=DeliveryCompany._meta.get_field('governorates').verbose_name,
+        help_text=DeliveryCompany._meta.get_field('governorates').help_text)
+    # A company starts with a login of its own, made here in one step.
+    login_name = forms.CharField(
+        required=False, max_length=150, label='اسم دخول جديد', widget=UnfoldAdminTextInputWidget,
+        help_text='يُنشأ به حساب للشركة تدخل به بوابة التوصيل')
+    login_password = forms.CharField(
+        required=False, strip=False, label='كلمة سرّه',
+        widget=UnfoldAdminPasswordToggleWidget(attrs={'autocomplete': 'new-password'}),
+        help_text='أعطها للشركة. لا تظهر بعد الحفظ، وتُبدَّل من صفحة المستخدم')
+
+    class Meta:
+        model = DeliveryCompany
+        fields = '__all__'
+
+    def clean(self):
+        data = super().clean()
+        name, password = (data.get('login_name') or '').strip(), data.get('login_password') or ''
+        if not name and not password:
+            return data
+        if data.get('account'):
+            self.add_error('login_name', 'اخترت حساباً موجوداً: امسحه لتنشئ حساباً جديداً.')
+        elif not name:
+            self.add_error('login_name', 'اكتب اسم الدخول.')
+        elif User.objects.filter(username__iexact=name).exists():
+            self.add_error('login_name', 'هذا الاسم مأخوذ.')
+        else:
+            try:
+                User._meta.get_field('username').run_validators(name)
+            except ValidationError as error:
+                self.add_error('login_name', error.messages)
+            weak = password_error(password, user=User(username=name))
+            if weak:
+                self.add_error('login_password', weak)
+        data['login_name'] = name
+        return data
+
+
 @admin.register(DeliveryCompany)
 class DeliveryCompanyAdmin(ModelAdmin):
+    form = DeliveryCompanyForm
     inlines = [DeliveryRateInline]
     list_display = (
         'name', 'account', 'primary_contact_phone',
         'intra_governorate_fee', 'inter_governorate_fee', 'platform_commission_percent',
-        'outstanding_liability_badge', 'is_active', 'created_at',
+        'outstanding_liability_badge', 'is_active', 'accepts_new', 'created_at',
     )
-    list_filter = ('is_active',)
+    list_filter = ('is_active', 'accepts_new')
+    fieldsets = (
+        ('الشركة', {'fields': (
+            'name', 'account', 'primary_contact_name', 'primary_contact_phone', 'is_active')}),
+        ('أجورها', {'fields': (
+            'intra_governorate_fee', 'inter_governorate_fee', 'platform_commission_percent',
+            'max_combined_units')}),
+        ('نصيبها من الطلبات', {
+            'fields': ('accepts_new', 'priority', 'share', 'daily_capacity', 'governorates'),
+            'description': 'تُستعمل مع طريقة التوزيع في صفحة «توزيع التوصيل».'}),
+        ('المرفوض والراجع', {
+            'fields': ('refused_bearer', 'refused_percent', 'return_percent'),
+            'description': 'المرفوض: رفضه الزبون بلا سبب، أو رُدّت شكواه. الراجع: نزاع حُسم بإعادة '
+                           'البضاعة إلى البائع، ويُختار في صفحة النزاع من يدفع أجرة الذهاب وأجرة الإرجاع: '
+                           'الزبون مما دفعه، أو البائع. المنصة لا تدفع عن أحد. يسري على ما يُسند بعد الحفظ؛ وما أُسند قبله يبقى على شرطه.'}),
+        ('حسابها مع المنصة', {'fields': ('cash_limit', 'settle_every_days')}),
+    )
     search_fields = ('name', 'account__username', 'primary_contact_phone')
     raw_id_fields = ('account',)
     list_select_related = ('account',)
+    # Where its money goes and what the platform takes of it: pointing
+    # `account` at another user would send every fee share there. The team
+    # that works with the couriers does not change these; the owner does.
+    MONEY_FIELDS = ('account', 'platform_commission_percent', 'cash_limit', 'settle_every_days',
+                    'refused_bearer', 'refused_percent', 'return_percent')
 
-    @admin.display(description='الذمة النقدية الحالية')
+    def get_readonly_fields(self, request, obj=None):
+        return () if request.user.is_superuser else self.MONEY_FIELDS
+
+    def get_fieldsets(self, request, obj=None):
+        if not request.user.is_superuser or (obj is not None and obj.account_id):
+            return self.fieldsets
+        title, options = self.fieldsets[0]
+        fields = options['fields']
+        at = fields.index('account') + 1
+        return ((title, {**options, 'fields': (*fields[:at], 'login_name', 'login_password', *fields[at:])}),
+                *self.fieldsets[1:])
+
+    def save_model(self, request, obj, form, change):
+        login = form.cleaned_data.get('login_name')
+        if login and request.user.is_superuser and not obj.account_id:
+            obj.account = User.objects.create_user(username=login, password=form.cleaned_data['login_password'])
+        super().save_model(request, obj, form, change)
+        if not obj.account_id:
+            messages.warning(request, f'«{obj.name}» بلا حساب في البوابة: لن ترى طلباتها. ينشئه لها المدير.')
+        from .services import dispatch
+        if not change or {'is_active', 'accepts_new', 'share', 'governorates'} & set(form.changed_data):
+            dispatch.restart_shares()
+        left = 0 if obj.is_active else obj.delivery_orders.filter(status__in=dispatch.OPEN).count()
+        if left:
+            messages.warning(request, format_html(
+                '«{}» موقوفة ومعها طلبات مفتوحة ({}) لن تراها. <a href="{}?company={}#move">انقلها إلى شركة أخرى</a>.',
+                obj.name, left, reverse('admin-dispatch'), obj.pk))
+
+    def has_delete_permission(self, request, obj=None):
+        # Its orders would lose their company, and its account its entries
+        # (PROTECT). Stop it (is_active) instead.
+        if obj is None or obj.delivery_orders.exists():
+            return False
+        return super().has_delete_permission(request, obj)
+
+    @admin.display(description='حسابها مع المنصة')
     def outstanding_liability_badge(self, obj):
         amount = obj.outstanding_cash_liability()
-        if amount <= 0:
-            return '—'
         return format_html(
-            '<span style="background:#9C621620;color:#9C6216;padding:2px 10px;border-radius:999px;'
-            'font-size:12px;font-weight:600;white-space:nowrap;">{}</span>',
-            amount,
+            '<a href="{}" style="background:#9C621620;color:#9C6216;padding:2px 10px;border-radius:999px;'
+            'font-size:12px;font-weight:600;white-space:nowrap;">{}</a>',
+            reverse('admin-money-courier', args=[obj.pk]),
+            'عليها %s د.ع' % '{:,.0f}'.format(amount) if amount > 0 else 'الحساب',
         )
 
 
@@ -1417,9 +1562,9 @@ class DeliveryBatchAdmin(ModelAdmin):
 @admin.register(DeliveryOrder)
 class DeliveryOrderAdmin(ModelAdmin):
     """
-    cash_settlement is only ever set through settle_cash_action below — a
-    plain field edit could silently untrack a company's cash liability
-    without the audit trail CashSettlement exists for.
+    What the company owes is settled on its account page (core/money/couriers),
+    by amount and by finance; cash_settlement here only shows which entry
+    covered this order.
     """
     list_display = (
         'id', 'reservation', 'direction', 'status', 'company',
@@ -1430,87 +1575,62 @@ class DeliveryOrderAdmin(ModelAdmin):
     search_fields = ('reservation__id', 'item_summary', 'to_name', 'from_name')
     raw_id_fields = ('reservation', 'company', 'dispute')
     list_select_related = ('reservation', 'reservation__item', 'reservation__buyer', 'company', 'cash_settlement')
-    actions = ['settle_cash_action']
 
     # What the courier owes and has handed over. A team that could edit the
     # sums could forgive them; the superuser keeps the way to fix a mistake.
     EDITABLE = ('special_notes', 'failure_reason')
+    actions = ('move_to_company',)
+
+    @admin.action(description='نقل إلى شركة توصيل أخرى', permissions=['change'])
+    def move_to_company(self, request, queryset):
+        # The page asks to whom and why, and the service recomputes what the
+        # new company owes (services/dispatch.transfer).
+        ids = ','.join(str(pk) for pk in queryset.values_list('pk', flat=True)[:300])
+        return redirect(reverse('admin-dispatch') + f'?ids={ids}#move')
 
     def get_readonly_fields(self, request, obj=None):
         if request.user.is_superuser:
-            return ('cash_settlement',)
+            # Changing the company here would leave the old one's commission
+            # and cash on the order: move_to_company does it whole.
+            return ('cash_settlement',) if obj is None else ('cash_settlement', 'company')
         return [f.name for f in self.model._meta.fields if f.name not in self.EDITABLE]
 
     def has_add_permission(self, request):
         return request.user.is_superuser
 
-    @admin.action(description='تسجيل تسوية نقدية للمبالغ المُحصَّلة', permissions=['change'])
-    def settle_cash_action(self, request, queryset):
-        eligible = queryset.filter(cash_collected=True, cash_settlement__isnull=True,
-                                   cash_due_to_platform__gt=0)
 
-        if not eligible.exists():
-            self.message_user(
-                request,
-                'لا توجد طلبات مؤهَّلة ضمن التحديد — يجب أن تكون محصَّلة نقداً ولم تُسوَّ بعد.',
-                level=messages.ERROR,
-            )
-            return None
+@admin.register(DeliveryTransfer)
+class DeliveryTransferAdmin(ModelAdmin):
+    """Orders moved between companies, read-only: written by
+    services/dispatch.transfer from the «توزيع التوصيل» page."""
+    list_display = ('order', 'from_company', 'to_company', 'reason', 'with_goods', 'moved_by', 'created_at')
+    list_filter = ('from_company', 'to_company')
+    search_fields = ('order__id', 'reason')
+    list_select_related = ('order', 'from_company', 'to_company', 'moved_by')
 
-        # .order_by() clears DeliveryOrder's default Meta.ordering (by
-        # assigned_at) first — left in place, MySQL folds it into the
-        # DISTINCT clause and company_id stops deduplicating.
-        company_ids = list(eligible.order_by().values_list('company_id', flat=True).distinct())
-        if len(company_ids) > 1 or company_ids[0] is None:
-            self.message_user(
-                request,
-                'التحديد يشمل أكثر من شركة توصيل (أو طلباً بلا شركة) — اختر طلبات شركة واحدة فقط لكل تسوية.',
-                level=messages.ERROR,
-            )
-            return None
+    def has_add_permission(self, request):
+        return False
 
-        company = DeliveryCompany.objects.get(pk=company_ids[0])
-        # The net the company owes, not the gross it collected: it keeps its
-        # own delivery earnings out of the cash on the spot (see
-        # DeliveryOrder.cash_due_to_platform).
-        total = eligible.aggregate(total=Sum('cash_due_to_platform'))['total'] or Decimal('0.00')
+    def has_change_permission(self, request, obj=None):
+        return False
 
-        if 'apply' in request.POST:
-            notes = request.POST.get('notes', '').strip()
-            settlement = CashSettlement.objects.create(
-                company=company, amount=total, settled_by=request.user, notes=notes,
-            )
-            count = eligible.update(cash_settlement=settlement)
-            self.message_user(
-                request,
-                f'تم تسجيل تسوية بمبلغ {total} مع {company.name} ({count} طلب).',
-                level=messages.SUCCESS,
-            )
-            return None
-
-        context = dict(
-            self.admin_site.each_context(request),
-            title='تسجيل تسوية نقدية',
-            queryset=eligible,
-            company=company,
-            total=total,
-            opts=self.model._meta,
-            action_checkbox_name=ACTION_CHECKBOX_NAME,
-        )
-        return TemplateResponse(request, 'admin/core/deliveryorder/settle_cash_confirmation.html', context)
+    def has_delete_permission(self, request, obj=None):
+        return False
 
 
 @admin.register(CashSettlement)
 class CashSettlementAdmin(ModelAdmin):
-    """Created only via DeliveryOrderAdmin.settle_cash_action — a manual add
-    here would have no delivery orders backing it, and editing the amount
-    after the fact would desync it from what was actually recorded."""
-    list_display = ('company', 'amount', 'settled_by', 'order_count', 'created_at')
-    list_filter = ('company',)
-    search_fields = ('company__name', 'notes')
+    """The delivery companies' account entries, read-only. They are written on
+    the company's account page (core/money/courier_views), which moves the
+    wallets and tells the company; editing or deleting one here would change
+    what a company owes with no trace."""
+    list_display = ('company', 'kind', 'amount', 'method', 'reference', 'status', 'settled_by',
+                    'decided_by', 'company_ack', 'order_count', 'created_at')
+    list_filter = ('kind', 'status', 'company_ack', 'company')
+    search_fields = ('company__name', 'reference', 'notes')
     raw_id_fields = ('company', 'settled_by')
-    list_select_related = ('company', 'settled_by')
-    readonly_fields = ('company', 'amount', 'settled_by', 'notes', 'created_at')
+    list_select_related = ('company', 'settled_by', 'decided_by')
+    readonly_fields = tuple(f.name for f in CashSettlement._meta.fields)
 
     @admin.display(description='عدد الطلبات')
     def order_count(self, obj):
@@ -1520,6 +1640,9 @@ class CashSettlementAdmin(ModelAdmin):
         return False
 
     def has_change_permission(self, request, obj=None):
+        return False
+
+    def has_delete_permission(self, request, obj=None):
         return False
 
 
@@ -1640,12 +1763,12 @@ class WithdrawalRequestAdmin(ModelAdmin):
     a payout without the wallet's held_balance actually settling.
     admin_notes is safe to edit directly.
     """
-    list_display = ('user', 'amount', 'status_badge', 'risk_badge', 'card_last4', 'reviewed_by', 'created_at', 'review_link')
+    list_display = ('user', 'amount', 'fee', 'status_badge', 'risk_badge', 'card_last4', 'reviewed_by', 'created_at', 'review_link')
     list_filter = ('status',)
     search_fields = ('user__username',)
     raw_id_fields = ('user', 'reviewed_by')
     list_select_related = ('user', 'reviewed_by', 'batch')
-    readonly_fields = ('user', 'amount', 'holder_name', 'card_last4', 'status', 'reviewed_by',
+    readonly_fields = ('user', 'amount', 'fee', 'bank_fee', 'holder_name', 'card_last4', 'status', 'reviewed_by',
                        'reviewed_at', 'created_at', 'batch', 'first_approved_by', 'first_approved_at',
                        'risk_note')
     # Shown on the review page alone, while there is something to pay.
@@ -1722,7 +1845,8 @@ class WithdrawalRequestAdmin(ModelAdmin):
                 try:
                     if decision == 'approve':
                         approve_withdrawal(withdrawal, reviewed_by=request.user, admin_notes=admin_notes,
-                                           risk_note=admin_notes if flags else '')
+                                           risk_note=admin_notes if flags else '',
+                                           bank_fee=request.POST.get('bank_fee'))
                         messages.success(request, f'تم اعتماد طلب السحب #{withdrawal.id} وصرف المبلغ.')
                     else:
                         reject_withdrawal(withdrawal, reviewed_by=request.user, admin_notes=admin_notes)
@@ -1750,7 +1874,8 @@ class WithdrawalRequestAdmin(ModelAdmin):
 # Each is written on its own page, where the reason, the limit and the two
 # people are checked: corrections at admin-money-corrections, bank checks at
 # admin-money-day, transfer lists at admin-money-transfers. Here they are read.
-from .money.models import MoneySnapshot, TransferBatch, WalletCorrection
+from .models import DispatchSettings  # noqa: E402
+from .money.models import MoneySnapshot, TransferBatch, TripDue, WalletCorrection, WithdrawalFee
 
 
 class _MoneyRecordAdmin(ModelAdmin):
@@ -1782,9 +1907,29 @@ class MoneySnapshotAdmin(_MoneyRecordAdmin):
 
 @admin.register(TransferBatch)
 class TransferBatchAdmin(_MoneyRecordAdmin):
-    list_display = ('id', 'status', 'created_by', 'paid_by', 'bank_reference', 'created_at', 'paid_at')
+    list_display = ('id', 'status', 'created_by', 'paid_by', 'bank_reference', 'bank_fee', 'created_at', 'paid_at')
     list_filter = ('status',)
     list_select_related = ('created_by', 'paid_by')
+
+
+# Each of these is worked from its own page: admin-money-dues,
+# admin-money-transfers and admin-dispatch.
+@admin.register(TripDue)
+class TripDueAdmin(_MoneyRecordAdmin):
+    list_display = ('id', 'user', 'order', 'amount', 'paid', 'cash', 'waived', 'created_at', 'settled_at')
+    list_filter = (('settled_at', admin.EmptyFieldListFilter),)
+    search_fields = ('user__username',)
+    list_select_related = ('user', 'order')
+
+
+@admin.register(WithdrawalFee)
+class WithdrawalFeeAdmin(_MoneyRecordAdmin):
+    list_display = ('fixed', 'percent', 'updated_at')
+
+
+@admin.register(DispatchSettings)
+class DispatchSettingsAdmin(_MoneyRecordAdmin):
+    list_display = ('method', 'updated_at')
 
 
 # =============================================================================
@@ -1809,7 +1954,6 @@ class LogEntryAdmin(BaseLogEntryAdmin, ModelAdmin):
 # =============================================================================
 # النظام القانوني — الوثائق والموافقات
 # =============================================================================
-from django import forms
 from .models import LegalDocument, LegalAcceptance
 
 

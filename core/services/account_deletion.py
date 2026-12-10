@@ -18,7 +18,7 @@ from django.db.models import Q
 def deletion_blocker(user):
     """سبب بالعربية يمنع حذف الحساب الآن، أو None إن جاز الحذف.
 
-    يمنع ما دام فيه مال حقيقي في منتصف الطريق: رصيد، طلب، مزاد، عمولة،
+    يمنع ما دام فيه مال حقيقي في منتصف الطريق: رصيد، أجرة توصيل عليه، طلب، مزاد، عمولة،
     نزاع، أو بضاعة جملة لم تُسوَّ."""
     from ..models import AuctionListing, Dispute, Reservation, Transaction, Wallet
     from .wholesale import holds_others_goods
@@ -27,6 +27,13 @@ def deletion_blocker(user):
     # الرصيد، فيُحذف حساب فيه مال.
     if Wallet.objects.filter(user=user, balance__gt=0).exists():
         return 'يوجد رصيد في محفظتك — يرجى سحبه بالكامل أولًا قبل حذف الحساب.'
+
+    # وإلا حذف حسابه وفتح غيره بالرقم نفسه ولا شيء عليه.
+    from ..money import dues
+    owed = dues.owed(user)
+    if owed > 0:
+        return ('عليك %s د.ع أجرة توصيل لشركة التوصيل — ادفعها لها نقداً، أو اشحن محفظتك بها لتُؤخذ منها، '
+                'قبل حذف الحساب.' % '{:,.0f}'.format(owed))
 
     if Reservation.objects.filter(
         Q(buyer=user) | Q(item__owner=user),

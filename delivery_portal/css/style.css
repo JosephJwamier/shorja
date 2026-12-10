@@ -300,9 +300,8 @@ main {
 .party__addr {
   color: var(--muted);
   font-size: .8rem;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  /* العنوان كاملاً: السائق يقرؤه من الهاتف، ولا يكفيه نصفه. */
+  overflow-wrap: anywhere;
 }
 
 .party__arrow {
@@ -387,4 +386,90 @@ main {
 @media (max-width: 480px) {
   .party { flex-direction: column; align-items: stretch; }
   .party__arrow { display: none; }
+}
+
+/* ── تبويب «الحساب» ──────────────────────────────────────────────── */
+.notice {
+  border-radius: var(--radius);
+  padding: .75rem 1rem;
+  margin-bottom: 1rem;
+  background: var(--warning-soft);
+  color: var(--warning);
+}
+.notice--danger { background: var(--danger-soft); color: var(--danger); }
+
+.money-cards {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(9.5rem, 1fr));
+  gap: .75rem;
+  margin-bottom: .75rem;
+}
+.money-card {
+  display: flex;
+  flex-direction: column;
+  gap: .2rem;
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  box-shadow: var(--shadow);
+  padding: .9rem 1rem;
+}
+.money-card--danger { border-color: var(--danger); background: var(--danger-soft); }
+.money-card__label { color: var(--muted); font-size: .85rem; }
+.money-card__value { font-size: 1.25rem; color: var(--accent-strong); }
+
+.aging {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(8rem, 1fr));
+  gap: .5rem;
+  margin: .75rem 0 1rem;
+}
+.aging__cell {
+  display: flex;
+  flex-direction: column;
+  background: var(--panel-2);
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  padding: .6rem .75rem;
+}
+
+.panel {
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  box-shadow: var(--shadow);
+  padding: 1rem;
+  margin-bottom: 1rem;
+}
+.panel h2 { font-size: 1.05rem; margin: 0 0 .75rem; }
+
+.entry { border-top: 1px solid var(--line); padding: .75rem 0; }
+.entry:first-of-type { border-top: 0; }
+.entry p { margin: .2rem 0; }
+.entry__actions { display: flex; gap: .5rem; margin-top: .5rem; }
+.entry__actions .btn { flex: 0 0 auto; width: auto; }
+.entry__dispute { display: grid; gap: .5rem; margin-top: .6rem; }
+.entry__dispute textarea {
+  font: inherit;
+  padding: .5rem .6rem;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  resize: vertical;
+}
+
+.statement__bar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: .5rem; }
+.statement__range { display: flex; flex-wrap: wrap; align-items: center; gap: .5rem; }
+.statement__range input { font: inherit; padding: .3rem .5rem; border: 1px solid var(--line); border-radius: 8px; }
+
+.table-wrap { overflow-x: auto; }
+.table { width: 100%; border-collapse: collapse; font-size: .9rem; }
+.table th { text-align: start; color: var(--muted); font-weight: 600; }
+.table th, .table td { padding: .45rem .5rem; border-bottom: 1px solid var(--line); white-space: nowrap; }
+.table td:nth-child(2) { white-space: normal; }
+.table__total td { font-weight: 700; background: var(--panel-2); }
+
+@media print {
+  .topbar, .toolbar, .entry__actions, .statement__range, .panel:not(.panel--statement), .money-cards, .aging { display: none !important; }
+  body { background: #fff; }
+  .panel { border: 0; box-shadow: none; }
 }

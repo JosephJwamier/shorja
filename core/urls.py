@@ -32,6 +32,7 @@ from .views import (
     DeliveryOrderViewSet,
     ReelViewSet,
 )
+from .delivery_company_views import DeliveryCompanyAccountViewSet
 from .legal_api import LegalDocumentViewSet
 
 
@@ -61,6 +62,8 @@ router.register(r'store-reviews', StoreReviewViewSet, basename='store-review')
 router.register(r'live-sessions', LiveSessionViewSet, basename='live-session')
 router.register(r'reels', ReelViewSet, basename='reel')
 router.register(r'delivery-orders', DeliveryOrderViewSet, basename='delivery-order')
+# The company's account with the platform, for its portal (delivery_portal/).
+router.register(r'delivery-company', DeliveryCompanyAccountViewSet, basename='delivery-company')
 router.register(r'legal/documents', LegalDocumentViewSet, basename='legal-document')
 
 from . import installment_views, live_hooks, payment_views

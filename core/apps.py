@@ -35,12 +35,28 @@ class CoreConfig(AppConfig):
         # core/money/audit.py) tells in sentences: badges, which decide who is
         # paid at once; the money pages' corrections, transfer lists and bank
         # checks; and the reports staff decide.
-        from .models import MoneySnapshot, Report, StoreBadge, TransferBatch, WalletCorrection
+        from .models import (
+            MoneySnapshot, Report, StoreBadge, TransferBatch, TripDue, WalletCorrection, WithdrawalFee,
+        )
         auditlog.register(StoreBadge)
         auditlog.register(WalletCorrection)
+        auditlog.register(TripDue)
+        auditlog.register(WithdrawalFee)
         auditlog.register(TransferBatch)
         auditlog.register(MoneySnapshot)
         auditlog.register(Report)
         # Coupons: one the platform pays for spends its money (money/audit.py).
         from .models import StoreCoupon
         auditlog.register(StoreCoupon)
+        # The delivery companies' accounts and terms (core/money/couriers.py):
+        # who recorded, netted, wrote off, or pointed a company's account and
+        # commission elsewhere. cash_since is a clock, not a decision.
+        from .models import CashSettlement, DeliveryCompany, DeliveryRate
+        auditlog.register(CashSettlement)
+        auditlog.register(DeliveryCompany, exclude_fields=['cash_since'])
+        auditlog.register(DeliveryRate)
+        # Which company gets the new orders, and orders moved between them
+        # (core/services/dispatch.py).
+        from .models import DeliveryTransfer, DispatchSettings
+        auditlog.register(DeliveryTransfer)
+        auditlog.register(DispatchSettings, exclude_fields=['balance_from', 'updated_at'])

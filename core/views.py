@@ -1752,6 +1752,7 @@ from .notifications import (
     notify_live_item_reserved,
     notify_live_item_sold_out,
     notify_delivery_arrived,
+    notify_due_unpaid,
     notify_delivery_refused,
     notify_cash_collected,
     notify_auction_won,
@@ -1770,6 +1771,7 @@ from .serializers import DeliveryOrderSerializer
 from django.core.exceptions import ValidationError as DjangoValidationError
 from .uploads import MAX_IMAGES_PER_REQUEST, validate_image
 from .querysets import item_related, reservation_related, user_related, with_store_numbers
+from .services import trip_terms
 from .delivery_utils import hand_over_batch_fee, record_receipt
 from .delivery_utils import (
     create_outbound_delivery_order,
@@ -4843,13 +4845,13 @@ def send_with_siblings(reservation, company, seller):
     for r in group:
         stamp_abroad_arrival(r)
     if len(group) == 1:
-        return create_outbound_delivery_order(tapped), 1, 1, Decimal('0.00')
+        return create_outbound_delivery_order(tapped, company), 1, 1, Decimal('0.00')
 
     orders, refunded = {}, Decimal('0.00')
     trips = pack_into_delivery_groups(group, company.max_combined_units)
     for trip in trips:
         if len(trip) == 1:
-            orders[trip[0].pk] = create_outbound_delivery_order(trip[0])
+            orders[trip[0].pk] = create_outbound_delivery_order(trip[0], company)
             continue
         _batch, trip_orders, trip_refunded = combine_deliveries(trip, company)
         refunded += trip_refunded
@@ -4940,7 +4942,8 @@ class ReservationViewSet(mixins.RetrieveModelMixin,
         """What delivery will cost for `item_id` to `location_id` — so the
         reservation sheet can show the fee before the buyer commits. Same
         rule as the charge itself (delivery_utils.quote_delivery_fee)."""
-        from .delivery_utils import get_active_delivery_company, quote_delivery_fee, resolve_pickup
+        from .delivery_utils import quote_delivery_fee, resolve_pickup
+        from .services import dispatch
         try:
             item = Item.objects.select_related('owner', 'current_holder').get(
                 id=int(request.query_params.get('item_id', 0)))
@@ -4949,12 +4952,12 @@ class ReservationViewSet(mixins.RetrieveModelMixin,
         except (Item.DoesNotExist, Location.DoesNotExist, ValueError):
             return Response({'success': False, 'message': 'المنتج أو العنوان غير موجود'},
                             status=status.HTTP_404_NOT_FOUND)
-        company = get_active_delivery_company()
+        seller_location, _, _ = resolve_pickup(item)
+        from_governorate = seller_location.state if seller_location else ''
+        company = dispatch.company_for_quote(request.user, item, location, from_governorate)
         if company is None:
             return Response({'success': True, 'data': {'fee': '0.00', 'company': None}})
-        seller_location, _, _ = resolve_pickup(item)
-        fee = quote_delivery_fee(company, seller_location.state if seller_location else '',
-                                 location.state, item.package_size)
+        fee = quote_delivery_fee(company, from_governorate, location.state, item.package_size)
         return Response({'success': True, 'data': {
             'fee': str(fee), 'company': company.name,
             'from_governorate': seller_location.state if seller_location else None,
@@ -5594,7 +5597,8 @@ class ReservationViewSet(mixins.RetrieveModelMixin,
             return Response({'success': False, 'message': abroad_refusal},
                             status=status.HTTP_400_BAD_REQUEST)
 
-        company = get_active_delivery_company()
+        from .services import dispatch
+        company = dispatch.company_to_send(reservation)
         if not company:
             return Response({
                 'success': False,
@@ -5903,7 +5907,8 @@ class ReservationViewSet(mixins.RetrieveModelMixin,
                 'message': 'لا يمكن دمج حجوزات لزبائن مختلفين أو عناوين توصيل مختلفة'
             }, status=status.HTTP_400_BAD_REQUEST)
 
-        company = get_active_delivery_company()
+        from .services import dispatch
+        company = dispatch.company_to_send(first)
         if not company:
             return Response({
                 'success': False,
@@ -6256,19 +6261,22 @@ class DeliveryOrderViewSet(viewsets.ReadOnlyModelViewSet):
             return DeliveryOrder.objects.none()
 
         user = self.request.user
+        everything = DeliveryOrder.objects.select_related('reservation', 'company')
         if staff_may(user, 'view_deliveryorder'):
-            return DeliveryOrder.objects.all()
+            return everything
 
         company = getattr(user, 'delivery_company', None)
         if company:
-            orders = DeliveryOrder.objects.filter(company=company)
+            if not company.is_active:
+                return DeliveryOrder.objects.none()
+            orders = everything.filter(company=company)
             # The portal's finished tab: lately, not since the beginning.
             days = self.request.query_params.get('days', '')
             if days.isdigit() and 0 < int(days) <= 3650:
                 orders = orders.filter(assigned_at__gte=timezone.now() - timedelta(days=int(days)))
             return orders
 
-        return DeliveryOrder.objects.filter(
+        return everything.filter(
             Q(reservation__buyer=user) | Q(reservation__item__owner=user)
         )
 
@@ -6278,6 +6286,12 @@ class DeliveryOrderViewSet(viewsets.ReadOnlyModelViewSet):
             return Response({
                 'success': False,
                 'message': 'تحديث الطلب لشركة التوصيل المكلّفة فقط'
+            }, status=status.HTTP_403_FORBIDDEN)
+        if not company.is_active:
+            # A stopped company keeps its login; it no longer works orders.
+            return Response({
+                'success': False, 'code': 'company_inactive',
+                'message': 'حساب شركتكم موقوف — راجعوا إدارة الشورجة'
             }, status=status.HTTP_403_FORBIDDEN)
         return None
 
@@ -6327,7 +6341,7 @@ class DeliveryOrderViewSet(viewsets.ReadOnlyModelViewSet):
         except Exception:
             return server_error('تعذّر تأكيد الاستلام')
 
-    @swagger_auto_schema(operation_description="Delivery company confirms the item physically reached the buyer — prompts the buyer to confirm or refuse receipt.")
+    @swagger_auto_schema(operation_description="Delivery company confirms the item physically reached the buyer — prompts the buyer to confirm or refuse receipt. On a return leg: the goods are with the seller; `seller_paid` (true/false) is required when collect_from_seller is above zero, with `collected`, the cash taken, when true.")
     @action(detail=True, methods=['post'], url_path='mark-arrived')
     def mark_arrived(self, request, pk=None):
         """Company signals the item is with the buyer now"""
@@ -6337,17 +6351,48 @@ class DeliveryOrderViewSet(viewsets.ReadOnlyModelViewSet):
         if denied:
             return denied
 
+        from .money import dues
         with transaction.atomic():
-            delivery_order = DeliveryOrder.objects.select_for_update().get(pk=delivery_order.pk)
+            # The trip out too, when the goods come back: the seller may owe both.
+            legs = DeliveryOrder.objects.filter(pk=delivery_order.pk)
+            if delivery_order.direction == 'return':
+                legs = DeliveryOrder.objects.filter(reservation=delivery_order.reservation_id)
+            delivery_order = {o.pk: o for o in legs.select_for_update().order_by('pk')}[delivery_order.pk]
             if delivery_order.status != 'picked_up':
                 return Response({
                     'success': False,
                     'message': 'لا يمكن تأكيد الوصول الآن'
                 }, status=status.HTTP_400_BAD_REQUEST)
 
+            seller_owes = dues.ZERO
+            if delivery_order.direction == 'return':
+                seller_owes = dues.total(dues.at_handover(delivery_order))
+            seller_paid = request.data.get('seller_paid')
+            if isinstance(seller_paid, str):
+                seller_paid = {'true': True, 'false': False}.get(seller_paid.lower())
+            refusal = None
+            if seller_paid and not dues.same_amount(request.data.get('collected'), seller_owes):
+                # Some of it was forgiven while the courier was on the way.
+                refusal = dues.changed(seller_owes)
+            elif seller_owes > 0 and not isinstance(seller_paid, bool):
+                refusal = 'على البائع %s د.ع أجرة توصيل. هل أخذتموها منه نقداً؟' % '{:,.0f}'.format(seller_owes)
+            if refusal:
+                return Response({
+                    'success': False, 'code': 'seller_owes', 'collect_from_seller': str(seller_owes),
+                    'message': refusal}, status=status.HTTP_400_BAD_REQUEST)
+
             delivery_order.status = 'delivered'
             delivery_order.delivered_at = timezone.now()
             delivery_order.save(update_fields=['status', 'delivered_at'])
+            if delivery_order.direction == 'return':
+                trip_terms.settle_return(delivery_order)
+                if seller_owes > 0 and seller_paid:
+                    dues.paid_in_cash(dues.at_handover(delivery_order))
+                elif seller_owes > 0:
+                    seller = delivery_order.reservation.item.owner
+                    transaction.on_commit(lambda: notify_due_unpaid(seller, seller_owes), robust=True)
+                    dues.collect_later(seller)
+                delivery_order.refresh_from_db()
 
         if delivery_order.direction == 'return':
             # Back with the seller. Administrative: the money was settled when
@@ -6402,16 +6447,14 @@ class DeliveryOrderViewSet(viewsets.ReadOnlyModelViewSet):
                 delivery_order.status = 'failed'
                 delivery_order.failure_reason = reason
                 delivery_order.save(update_fields=['status', 'failure_reason'])
+                hand_over_batch_fee(reservation, delivery_order, at_door=True)
                 reservation.status = 'disputed'
                 reservation.save(update_fields=['status'])
                 dispute = Dispute.objects.create(
                     item=reservation.item, reservation=reservation,
                     complainant=reservation.buyer, defendant=reservation.item.owner,
                     title='تعذّر التوصيل', description=reason, reason='delivery_failed')
-                return_order = create_return_delivery_order(reservation, dispute=dispute)
-                return_order.status = 'picked_up'
-                return_order.picked_up_at = timezone.now()
-                return_order.save(update_fields=['status', 'picked_up_at'])
+                create_return_delivery_order(reservation, dispute=dispute, collected=True)
         except Exception:
             return server_error('تعذّر تسجيل الحالة')
 
@@ -6459,7 +6502,16 @@ class DeliveryOrderViewSet(viewsets.ReadOnlyModelViewSet):
 
         with transaction.atomic():
             # Re-read: a refusal may have landed since.
-            Reservation.objects.select_for_update().get(pk=delivery_order.reservation_id)
+            reservation = Reservation.objects.select_for_update().get(pk=delivery_order.reservation_id)
+            if reservation.status in ('refunded', 'cancelled', 'expired'):
+                # The money went back: the cash of a late «تم الاستلام»
+                # would be booked as collected for goods that went back too.
+                # (Not «completed» only: a wholesale store is paid before the
+                # goods arrive, and its buyer still pays the courier.)
+                return Response({
+                    'success': False,
+                    'message': 'حُسم هذا الطلب، فلا حاجة لتأكيد استلامه'
+                }, status=status.HTTP_400_BAD_REQUEST)
             delivery_order = DeliveryOrder.objects.select_for_update().get(pk=delivery_order.pk)
             if delivery_order.status != 'delivered':
                 return Response({
@@ -6483,7 +6535,7 @@ class DeliveryOrderViewSet(viewsets.ReadOnlyModelViewSet):
             'data': DeliveryOrderSerializer(delivery_order).data
         }, status=status.HTTP_200_OK)
 
-    @swagger_auto_schema(operation_description="Buyer refuses a delivered item at the door. With a stated reason this opens a support-reviewed dispute (full refund is the admin's call); with no reason it's a plain refusal and the deposit (+ delivery fee if paid in full) is forfeited once the company confirms it collected the item back.")
+    @swagger_auto_schema(operation_description="Buyer refuses a delivered item at the door. With a stated reason this opens a support-reviewed dispute (full refund is the admin's call); with no reason it's a plain refusal: the deposit and a prepaid delivery fee are forfeited once the company confirms it collected the item back.")
     @action(detail=True, methods=['post'], url_path='refuse-receipt')
     def refuse_receipt(self, request, pk=None):
         """
@@ -6493,8 +6545,8 @@ class DeliveryOrderViewSet(viewsets.ReadOnlyModelViewSet):
           - reason given -> a real Dispute is opened (support/admin decides
             the outcome via DisputeViewSet.resolve — same as any dispute).
           - no reason -> plain refusal, no complaint on record. The buyer
-            forfeits their deposit (and the delivery fee too if they paid in
-            full) — the seller and delivery company still did their part.
+            pays for the trip out of what they paid in the app and loses the
+            deposit (services.trip_terms). One who paid nothing loses nothing.
         """
         delivery_order = self.get_object()
         reservation = delivery_order.reservation
@@ -6532,6 +6584,7 @@ class DeliveryOrderViewSet(viewsets.ReadOnlyModelViewSet):
                 delivery_order.refused_at = timezone.now()
                 delivery_order.failure_reason = reason
                 delivery_order.save(update_fields=['status', 'refused_at', 'failure_reason'])
+                hand_over_batch_fee(reservation, delivery_order, at_door=True)
 
                 # Blocks cancel()/approve_and_release_payment() until the
                 # return leg's pickup settles this reservation to 'refunded'.
@@ -6560,11 +6613,18 @@ class DeliveryOrderViewSet(viewsets.ReadOnlyModelViewSet):
             except Exception as e:
                 logger.error(f"Failed to send delivery-refused notification: {e}", exc_info=True)
 
-            message = (
-                'تم رفض الاستلام وفتح نزاع — سيراجعه فريق الدعم ويقرر بشأن استرداد المبلغ'
-                if dispute else
-                'تم رفض الاستلام — سيُخصَم العربون (وأجور التوصيل إن دفعتها كاملة) بعد استلام الشركة للمنتج منك، ويُعاد الباقي'
-            )
+            if dispute:
+                message = 'تم رفض الاستلام وفتح نزاع — سيراجعه فريق الدعم ويقرر بشأن استرداد المبلغ'
+            elif reservation.amount_charged <= 0:
+                message = 'تم رفض الاستلام. لم تدفع شيئاً في التطبيق، فلا يُخصَم منك شيء'
+            elif reservation.is_deposit_only:
+                message = 'تم رفض الاستلام — سيُخصَم العربون بعد استلام الشركة للمنتج منك'
+            else:
+                fee = trip_terms.kept_on_refusal(delivery_order) > 0
+                lost = ' و'.join(filter(None, ['العربون' if reservation.deposit_amount > 0 else '',
+                                               'أجور التوصيل' if fee else '']))
+                message = 'تم رفض الاستلام — %sبعد استلام الشركة للمنتج منك' % (
+                    'سيُخصَم %s ويُعاد إليك الباقي ' % lost if lost else 'سيُعاد إليك مبلغك ')
             return Response({
                 'success': True,
                 'message': message,
@@ -6817,6 +6877,10 @@ class DisputeViewSet(viewsets.ModelViewSet):
                 resolution=resolution,
                 admin_notes=admin_notes,
                 partial_refund_amount=partial_refund_amount,
+                goods_back=serializer.validated_data['goods_back'],
+                outbound_payer=serializer.validated_data['outbound_payer'],
+                return_payer=serializer.validated_data['return_payer'],
+                cash_taken=serializer.validated_data['cash_taken'],
             )
 
             return Response({
@@ -10655,10 +10719,25 @@ class WalletViewSet(viewsets.ViewSet):
                         'message': f'لديك {settings.WITHDRAWALS_MAX_PENDING} طلبات سحب قيد المراجعة — انتظر البتّ فيها أو ألغِ أحدها'
                     }, status=status.HTTP_400_BAD_REQUEST)
 
+                # Out of the amount. Refused if it is not the fee they were
+                # shown; a dinar apart is the app's rounding.
+                from .money import withdraw_fees
+                from .money.models import WithdrawalFee
+                fee, shown = withdraw_fees.quote(amount), serializer.validated_data.get('fee')
+                if shown is not None and abs(shown - fee) > 1:
+                    rates = WithdrawalFee.current()
+                    return Response({
+                        'success': False, 'code': 'fee_changed',
+                        'withdrawal_fee': {'fixed': str(rates.fixed), 'percent': str(rates.percent)},
+                        'message': f'تغيّرت عمولة كي كارد: {fee:,.0f} د.ع على هذا المبلغ، ويصلك {amount - fee:,.0f} د.ع. '
+                                   'أعد الإرسال إن وافقت.'
+                    }, status=status.HTTP_400_BAD_REQUEST)
+
                 wallet.hold(amount)  # lock the funds
                 wd = WithdrawalRequest.objects.create(
                     user=request.user,
                     amount=amount,
+                    fee=fee,
                     card_last4=account_number[-4:],
                     account_number=account_number,
                     holder_name=serializer.validated_data['holder_name'].strip(),
@@ -10668,7 +10747,8 @@ class WalletViewSet(viewsets.ViewSet):
 
             return Response({
                 'success': True,
-                'message': 'أُرسل طلب السحب وهو قيد المراجعة',
+                'message': 'أُرسل طلب السحب وهو قيد المراجعة' + (
+                    f'. يصلك {wd.net:,.0f} د.ع بعد عمولة كي كارد {wd.fee:,.0f} د.ع' if wd.fee else ''),
                 'data': WithdrawalRequestSerializer(wd).data
             }, status=status.HTTP_201_CREATED)
         except Exception:
@@ -10716,7 +10796,8 @@ class AdminWithdrawalViewSet(viewsets.ReadOnlyModelViewSet):
         """Approve: settle held funds and (simulated) pay out to the card."""
         wd = self.get_object()
         try:
-            approve_withdrawal(wd, reviewed_by=request.user, admin_notes=request.data.get('admin_notes', ''))
+            approve_withdrawal(wd, reviewed_by=request.user, admin_notes=request.data.get('admin_notes', ''),
+                               bank_fee=request.data.get('bank_fee'))
             return Response({'success': True, 'message': 'اعتُمد السحب',
                              'data': WithdrawalRequestSerializer(wd).data})
         except WithdrawalReviewError as e:

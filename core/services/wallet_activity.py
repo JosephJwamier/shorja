@@ -25,6 +25,7 @@ from decimal import Decimal
 from django.db.models import Q
 from django.utils import timezone
 
+from ..money import dues
 from ..models import (
     PaymentIntent, Reservation, Transaction, WithdrawalRequest, get_or_create_wallet,
 )
@@ -143,6 +144,10 @@ def _transaction_entry(txn, user):
         return _entry(kind="withdrawal", direction="out", amount=txn.amount,
                       title="سحب من المحفظة", from_label=WALLET, to_label="بطاقتك/حسابك", **base)
 
+    if kind == "withdrawal_fee":
+        return _entry(kind="withdrawal", direction="out", amount=txn.amount,
+                      title="عمولة كي كارد على السحب", from_label=WALLET, to_label="كي كارد", **base)
+
     if kind == "commission":
         direction = "in" if txn.status == "completed" else "hold"
         note = "" if txn.status == "completed" else "بانتظار تحرير المبلغ للبائع"
@@ -175,6 +180,18 @@ def _transaction_entry(txn, user):
                       title="تصحيح من الإدارة", from_label="الإدارة" if credit else WALLET,
                       to_label=WALLET if credit else "الإدارة", **base)
 
+    if kind == "courier_netting":
+        # A delivery company's fees taken against the cash it owes
+        # (core/money/couriers.py).
+        return _entry(kind="correction", direction="out", amount=txn.amount,
+                      title="مقاصّة مع نقد التوصيل", from_label=WALLET, to_label="ما على الشركة للمنصة", **base)
+
+    if kind == "courier_trip":
+        # A trip that brought no sale, put on this user (services/trip_terms.py).
+        return _entry(kind="delivery_fee", direction="out", amount=txn.amount,
+                      title="أجرة رحلة توصيل", from_label=WALLET,
+                      to_label="شركة التوصيل" + (" — " + _res_label(res) if res else ""), **base)
+
     return _entry(kind=kind, direction="out", amount=txn.amount, title=kind,
                   from_label=WALLET, to_label="", **base)
 
@@ -195,7 +212,7 @@ def _withdrawal_entries(user):
             amount=w.amount, status=w.status, title=title, from_label=WALLET,
             to_label="بطاقة ****%s" % w.card_last4 if w.card_last4 else "بطاقتك/حسابك",
             occurred_at=w.reviewed_at or w.created_at, ref_type="withdrawal", ref_id=w.id,
-            note=note,
+            note=note + (f" · يصلك {w.net:,.0f} د.ع بعد عمولة كي كارد" if w.fee and w.status == "pending" else ""),
         ))
     return out
 
@@ -286,5 +303,7 @@ def build_activity(user, limit=200):
         "available_balance": _money(wallet.available_balance),
         "escrow": escrow_summary(user),
         "pending_topups": pending_intents(user).count(),
+        # Delivery fees they have yet to pay (core/money/dues.py).
+        "trip_due": _money(dues.owed(user)),
         "entries": entries[:limit],
     }

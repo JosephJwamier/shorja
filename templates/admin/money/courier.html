@@ -1,0 +1,155 @@
+{% extends 'admin/base.html' %}
+{% load admin_money %}
+
+{% comment %}
+حساب شركة توصيل واحدة (core/money/couriers.py): ما عليها وما لها، وتسجيل
+النقد الذي تسلّمه والمقاصّة والشطب والتصحيح، وكشف الحساب.
+{% endcomment %}
+
+{% block title %}حساب {{ company.name }} | {{ site_title }}{% endblock %}
+{% block extrahead %}{{ block.super }}{% include 'admin/people/_style.html' %}{% endblock %}
+{% block branding %}{% include "unfold/helpers/site_branding.html" %}{% endblock %}
+
+{% block content %}
+{% with card="pp-card border border-base-200 dark:border-base-700 bg-white dark:bg-base-800 p-5" sub="text-xs text-font-subtle-light dark:text-font-subtle-dark" %}
+<div class="flex flex-col gap-6">
+
+  <div class="{{ card }}">
+    <div class="flex flex-wrap items-center justify-between gap-2">
+      <h1 class="text-lg font-semibold">{{ company.name }}{% if not company.is_active %} <span class="pp-chip pp-chip-red">موقوفة</span>{% endif %}</h1>
+      <span class="{{ sub }}">حساب الدخول: {{ company.account|default:"—" }} · عمولة المنصة من أجرتها {{ company.platform_commission_percent|floatformat:"-2" }}% · حدّ النقد {{ company.cash_limit|iqd }} · تُسوّى كل {{ company.settle_every_days|days_ar }}</span>
+    </div>
+    <dl class="pp-money grid grid-cols-2 lg:grid-cols-4 gap-4 mt-4">
+      <div><dt>{% if debt < 0 %}سلّمت مقدّماً{% else %}عليها للمنصة{% endif %}</dt><dd class="pp-num {% if over_limit %}pp-red{% endif %}">{{ debt|iqd_abs }} د.ع</dd>
+        {% if debt < 0 %}<span class="{{ sub }}">نقد طلبات لم يؤكّدها الزبائن بعد</span>{% endif %}
+        {% if oldest_days is not None and debt > 0 %}<span class="{{ sub }}">{% if oldest_days %}أقدم نقد منذ {{ oldest_days|days_ar }}{% else %}كلّه من اليوم{% endif %}</span>{% endif %}</div>
+      <div><dt>معها ولم يؤكّده الزبون</dt><dd class="pp-num">{{ cash_in_hand|iqd }} د.ع</dd>
+        <span class="{{ sub }}">يصير عليها حين يؤكّد الزبون</span></div>
+      <div><dt>لها في محفظتها</dt><dd class="pp-num">{{ wallet|iqd }} د.ع</dd>
+        <span class="{{ sub }}">أجور لم تأخذها الشركة نقداً</span></div>
+      <div><dt>الصافي</dt><dd class="pp-num {% if net < 0 %}pp-red{% elif net > 0 %}pp-green{% endif %}">{{ net|iqd_abs }} د.ع</dd>
+        <span class="{{ sub }}">{% if net > 0 %}لها عند المنصة{% elif net < 0 %}عليها للمنصة{% else %}متعادل{% endif %}</span></div>
+    </dl>
+    {% if seller_dues %}<p class="text-sm mt-2">لها على بائعين أجور لم تُدفع بعد: {% if can_open_dues %}<a class="text-primary-600" href="{% url 'admin-money-dues' %}?company={{ company.pk }}">{{ seller_dues|iqd }} د.ع</a>{% else %}<b>{{ seller_dues|iqd }} د.ع</b>{% endif %}. ليست على المنصة.</p>{% endif %}
+    <div class="flex flex-wrap gap-2 mt-2">
+      {% for b in aging %}{% if b.count %}<span class="pp-chip">{{ b.label }}: {{ b.amount|iqd }} د.ع ({{ b.count|orders_ar }})</span>{% endif %}{% endfor %}
+    </div>
+  </div>
+
+  {% if can_record %}
+  <div class="grid grid-cols-1 lg:grid-cols-2 gap-6">
+    <div class="{{ card }}">
+      <h2 class="text-sm font-semibold">نقد سلّمته الشركة</h2>
+      <p class="{{ sub }} mt-1 mb-3">اكتب ما وصل فعلاً، وإن كان أقل من مجموع الطلبات. الفرق يبقى عليها، والطلبات الأقدم تُعدّ مُسوّاة أولاً. فوق {{ two_person_above|iqd }} د.ع يؤكّده موظف مالي آخر.</p>
+      <form method="post" class="flex flex-col gap-2">{% csrf_token %}<input type="hidden" name="do" value="cash">
+        <label class="text-sm">المبلغ (د.ع)<input class="pp-input pp-num" name="amount" inputmode="decimal" dir="ltr" required></label>
+        <fieldset class="text-sm">{% for value, label in methods %}<label class="inline-flex items-center gap-2" style="margin-inline-end:20px"><input type="radio" name="method" value="{{ value }}" required>{{ label }}</label>{% endfor %}</fieldset>
+        <label class="text-sm">رقم الوصل أو الحوالة<input class="pp-input" name="reference" maxlength="100" dir="ltr"></label>
+        <label class="text-sm">ملاحظة<input class="pp-input" name="note" maxlength="500"></label>
+        <div><button class="pp-btn pp-primary" onclick="return confirm('تسجيل استلام ' + this.form.amount.value + ' د.ع من الشركة؟')">سجّل الاستلام</button></div>
+      </form>
+    </div>
+    <div class="{{ card }}">
+      <h2 class="text-sm font-semibold">مقاصّة من أجورها</h2>
+      <p class="{{ sub }} mt-1 mb-3">تُخصم من محفظتها (فيها {{ wallet|iqd }} د.ع) وتنقص ما عليها بالقدر نفسه، بلا نقد يدخل ولا يخرج.</p>
+      <form method="post" class="flex flex-col gap-2 mb-4">{% csrf_token %}<input type="hidden" name="do" value="netting">
+        <label class="text-sm">المبلغ (د.ع)<input class="pp-input pp-num" name="amount" inputmode="decimal" dir="ltr" required></label>
+        <label class="text-sm">ملاحظة<input class="pp-input" name="note" maxlength="500"></label>
+        <div><button class="pp-btn pp-plain" onclick="return confirm('خصم ' + this.form.amount.value + ' د.ع من محفظة الشركة مقابل ما عليها؟')">سجّل المقاصّة</button></div>
+      </form>
+      <details class="pp-act"><summary class="text-sm font-semibold">شطب أو تصحيح</summary>
+        <form method="post" class="flex flex-col gap-2 mt-3">{% csrf_token %}
+          <label class="text-sm">المبلغ (د.ع)<input class="pp-input pp-num" name="amount" inputmode="decimal" dir="ltr" required></label>
+          <label class="text-sm">السبب (إلزامي، تراه الشركة)<input class="pp-input" name="note" maxlength="500" required></label>
+          <div class="flex flex-wrap gap-2">
+            <button class="pp-btn pp-danger" name="do" value="write_off" onclick="return confirm('شطب ' + this.form.amount.value + ' د.ع مما على الشركة؟ تتحمّله المنصة، وينتظر المدير.')">شطب تتحمّله المنصة</button>
+            <button class="pp-btn pp-plain" name="do" value="adjust_up" onclick="return confirm('زيادة ما على الشركة ' + this.form.amount.value + ' د.ع؟')">تصحيح يزيد ما عليها</button>
+          </div>
+        </form>
+      </details>
+    </div>
+  </div>
+  {% endif %}
+
+  <div class="{{ card }}" id="entries">
+    <h2 class="text-sm font-semibold mb-3">حركات الحساب</h2>
+    {% if entries %}
+    <table class="pp-table">
+      <tr><th>#</th><th>الحركة</th><th>المبلغ</th><th>كيف</th><th>الحالة</th><th>سجّلها</th><th>قرّرها</th><th>الشركة</th><th>متى</th><th></th></tr>
+      {% for e in entries %}
+      <tr>
+        <td>{{ e.pk }}</td>
+        <td>{{ e.get_kind_display }}{% if e.notes %}<div class="{{ sub }}">{{ e.notes }}</div>{% endif %}</td>
+        <td class="pp-num">{{ e.amount|iqd }}</td>
+        <td>{% if e.method %}{{ e.get_method_display }}{% endif %}{% if e.reference %}<div class="{{ sub }}" dir="ltr">{{ e.reference }}</div>{% endif %}</td>
+        <td><span class="pp-chip {% if e.status == 'applied' %}pp-chip-green{% elif e.status == 'rejected' %}pp-chip-red{% endif %}">{{ e.get_status_display }}</span>
+          {% if e.decision_note %}<div class="{{ sub }}">{{ e.decision_note }}</div>{% endif %}</td>
+        <td>{{ e.settled_by|default:"—" }}</td><td>{{ e.decided_by|default:"—" }}</td>
+        <td>{% if e.kind in e.AUTO_KINDS %}—{% elif e.company_ack == 'confirmed' %}<span class="pp-chip pp-chip-green">أكّدتها</span>
+          {% elif e.company_ack == 'disputed' %}<span class="pp-chip pp-chip-red">اعترضت</span><div class="{{ sub }}">{{ e.company_note }}</div>
+            {% if can_record %}<form method="post" class="flex flex-wrap gap-2 mt-1">{% csrf_token %}<input type="hidden" name="entry" value="{{ e.pk }}">
+              <input class="pp-input" name="note" required placeholder="كيف عولج؟" style="min-width:140px">
+              <button class="pp-btn pp-plain" name="do" value="resolve">أغلق الاعتراض</button></form>{% endif %}
+          {% elif e.company_ack == 'resolved' %}<span class="pp-chip">عولج اعتراضها</span><div class="{{ sub }}">{{ e.company_note }}</div>
+          {% elif e.status == 'applied' %}<span class="{{ sub }}">لم تُجب</span>{% endif %}</td>
+        <td class="{{ sub }}">{{ e.created_at|date:"Y-m-d H:i" }}</td>
+        <td>
+          {% if e.can_decide %}
+          <form method="post" class="flex flex-wrap gap-2">{% csrf_token %}<input type="hidden" name="entry" value="{{ e.pk }}">
+            <input class="pp-input" name="note" placeholder="ملاحظة (إلزامية عند الرفض)" style="min-width:160px">
+            <button class="pp-btn pp-primary" name="do" value="approve" onclick="return confirm('تأكيد {{ e.get_kind_display }} بمبلغ {{ e.amount|iqd }} د.ع؟')">أؤكّد</button>
+            <button class="pp-btn pp-danger" name="do" value="reject">ارفض</button>
+          </form>
+          {% elif e.status == 'pending' %}<span class="{{ sub }}">{% if e.kind == 'write_off' %}بانتظار المدير{% else %}بانتظار موظف مالي آخر{% endif %}</span>{% endif %}
+        </td>
+      </tr>
+      {% endfor %}
+    </table>
+    {% else %}<p class="{{ sub }}">لا حركات بعد.</p>{% endif %}
+  </div>
+
+  <div class="grid grid-cols-1 lg:grid-cols-2 gap-6">
+    <div class="{{ card }}">
+      <h2 class="text-sm font-semibold mb-3">طلبات لم يُسلَّم نقدها — {{ unsettled_total|iqd }} د.ع</h2>
+      {% if corrections_total %}<p class="{{ sub }} mb-3">وعليها فوقها {{ corrections_total|iqd }} د.ع من تصحيحات وأجور تُحصَّل من البائعين، لا من نقد طلب بعينه.</p>{% endif %}
+      {% if unsettled %}<table class="pp-table">
+        <tr><th>الطلب</th><th>المنتج</th><th>الباقي للمنصة</th><th>أكّده الزبون</th></tr>
+        {% for o in unsettled %}<tr><td>#{{ o.pk }}</td><td>{{ o.item_summary }}</td>
+          <td class="pp-num">{{ o.still_owed|iqd }}{% if o.paid_part %}<div class="{{ sub }}">من {{ o.cash_due_to_platform|iqd }}، دُفع {{ o.paid_part|iqd }}</div>{% endif %}</td>
+          <td class="{{ sub }}">{{ o.cash_collected_at|date:"Y-m-d" }}</td></tr>{% endfor %}
+      </table>{% else %}<p class="{{ sub }}">لا شيء.</p>{% endif %}
+    </div>
+    <div class="{{ card }}">
+      <h2 class="text-sm font-semibold mb-3">معها ولم يؤكّده الزبون — {{ in_hand_total|iqd }} د.ع</h2>
+      {% if in_hand %}<table class="pp-table">
+        <tr><th>الطلب</th><th>المنتج</th><th>للمنصة</th><th>وصل</th></tr>
+        {% for o in in_hand %}<tr><td>#{{ o.pk }}</td><td>{{ o.item_summary }}</td><td class="pp-num">{{ o.cash_due_to_platform|iqd }}</td>
+          <td class="{{ sub }}">{{ o.delivered_at|date:"Y-m-d H:i" }}</td></tr>{% endfor %}
+      </table>{% else %}<p class="{{ sub }}">لا شيء.</p>{% endif %}
+    </div>
+  </div>
+
+  <div class="{{ card }}" id="statement">
+    <div class="flex flex-wrap items-center justify-between gap-2 mb-3">
+      <h2 class="text-sm font-semibold">كشف الحساب</h2>
+      <form method="get" class="flex flex-wrap items-center gap-2 text-sm">
+        من <input class="pp-input" type="date" name="from" value="{{ from|date:'Y-m-d' }}" style="width:auto">
+        إلى <input class="pp-input" type="date" name="to" value="{{ to|date:'Y-m-d' }}" style="width:auto">
+        <button class="pp-btn pp-plain">عرض</button>
+        <button class="pp-btn pp-plain" name="download" value="1">Excel</button>
+      </form>
+    </div>
+    <table class="pp-table">
+      <tr><th>التاريخ</th><th>البيان</th><th>عليها</th><th>سلّمت أو خُصم</th><th>الرصيد</th></tr>
+      <tr><td></td><td class="font-semibold">رصيد أول المدة</td><td></td><td></td><td class="pp-num font-semibold">{{ statement.opening|iqd }}</td></tr>
+      {% for r in statement.rows %}
+      <tr><td class="{{ sub }}">{{ r.when|date:"Y-m-d H:i" }}</td><td>{{ r.label }}</td>
+        <td class="pp-num">{% if r.debit %}{{ r.debit|iqd }}{% endif %}</td><td class="pp-num">{% if r.credit %}{{ r.credit|iqd }}{% endif %}</td>
+        <td class="pp-num">{{ r.balance|iqd }}</td></tr>
+      {% endfor %}
+      <tr><td></td><td class="font-semibold">رصيد آخر المدة</td><td></td><td></td><td class="pp-num font-semibold">{{ statement.closing|iqd }}</td></tr>
+    </table>
+  </div>
+</div>
+{% endwith %}
+{% endblock %}

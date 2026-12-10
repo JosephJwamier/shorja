@@ -44,7 +44,7 @@ def day_bounds(day):
 
 def escrow_parts():
     """Money paid in the app and not yet in anyone's wallet, by where it waits."""
-    from core.models import Bid, ItemTransfer, Reservation
+    from core.models import Bid, DeliveryOrder, ItemTransfer, Reservation
 
     # Paid and not yet handed to the seller. amount_charged counts a
     # deposit-only order's cash once the courier confirms collecting it.
@@ -70,16 +70,20 @@ def escrow_parts():
     auctions += _total(Reservation.objects.filter(
         auction__isnull=False, completed_at__isnull=True, status='pending'), 'deposit_amount')
 
-    return {'orders': orders, 'wholesale': wholesale, 'auctions': auctions,
-            'total': orders + wholesale + auctions}
+    # A trip back's fee, taken when a dispute refunded the buyer, until the
+    # goods reach the seller (services/trip_terms.refund_by_ruling).
+    trips = _total(DeliveryOrder.objects.filter(trip_held__gt=0, trip_paid__isnull=True), 'trip_held')
+
+    return {'orders': orders, 'wholesale': wholesale, 'auctions': auctions, 'trips': trips,
+            'total': orders + wholesale + auctions + trips}
 
 
 def courier_cash():
-    """Cash couriers collected for the platform and have not handed over."""
-    from core.models import DeliveryOrder
-
-    return _total(DeliveryOrder.objects.filter(cash_collected=True, cash_settlement__isnull=True),
-                  'cash_due_to_platform')
+    """Cash couriers collected for the platform and have not handed over:
+    every delivery company's debt (couriers.total_debt). Netting and
+    write-offs move a wallet by the same amount, so they need no flow."""
+    from . import couriers
+    return couriers.total_debt()
 
 
 def position():
@@ -121,8 +125,16 @@ def flows(start, end):
     topup_fee = _total(topups, 'fee')
     financing = Transaction.objects.filter(
         transaction_type='installment', status='completed', created_at__gte=start, created_at__lt=end)
-    settlements = CashSettlement.objects.filter(created_at__gte=start, created_at__lt=end)
+    # Cash actually handed over, on the day it was applied (a large one waits
+    # for a second person first). Netting and write-offs are not cash.
+    settlements = CashSettlement.objects.filter(
+        kind=CashSettlement.KIND_CASH, status=CashSettlement.STATUS_APPLIED,
+        applied_at__gte=start, applied_at__lt=end)
     paid_out = WithdrawalRequest.objects.filter(status='approved', reviewed_at__gte=start, reviewed_at__lt=end)
+    earned = platform_earned(start, end)
+    # What their owners were charged for Qi Card, and the difference from what
+    # it took (core/money/withdraw_fees.py): together, what it took.
+    charged = _total(paid_out, 'fee')
     corrections = WalletCorrection.objects.filter(
         status=WalletCorrection.STATUS_APPLIED, source=WalletCorrection.SOURCE_OUTSIDE,
         decided_at__gte=start, decided_at__lt=end)
@@ -142,8 +154,10 @@ def flows(start, end):
          'count': corrections.filter(direction=WalletCorrection.DIRECTION_CREDIT).count(), 'note': ''},
     ]
     rows_out = [
-        {'key': 'withdrawals', 'title': 'سحوبات حُوِّلت لأصحابها', 'amount': _total(paid_out, 'amount'),
+        {'key': 'withdrawals', 'title': 'سحوبات حُوِّلت لأصحابها', 'amount': _total(paid_out, 'amount') - charged,
          'count': paid_out.count(), 'note': ''},
+        {'key': 'withdrawal_fees', 'title': 'عمولة كي كارد على السحوبات', 'amount': charged + earned['transfer_loss'],
+         'count': paid_out.filter(fee__gt=0).count(), 'note': 'خُصم من أصحابها %s' % _iqd(charged)},
         {'key': 'corrections_out', 'title': 'قيود تصحيح: مال خرج خارج النظام', 'amount': corrections_out,
          'count': corrections.filter(direction=WalletCorrection.DIRECTION_DEBIT).count(), 'note': ''},
     ]
@@ -154,7 +168,7 @@ def flows(start, end):
         'total_in': total_in, 'total_out': total_out, 'net': total_in - total_out,
         'gateway_fee': topup_fee,
         'bank_only': {'reversed_count': reversed_.count(), 'reversed_amount': _total(reversed_, 'amount')},
-        'earned': platform_earned(start, end),
+        'earned': earned,
     }
 
 
@@ -169,8 +183,15 @@ def platform_earned(start, end):
     def kind(name):
         return _total(rows.filter(transaction_type=name), 'amount')
     commission, fee, coupons = kind('commission'), kind('installment_fee'), kind('coupon_subsidy')
+    # Cash of delivery companies the platform wrote off, less corrections the
+    # other way (core/money/couriers.py): losses like any other. It pays for
+    # nobody's trip, so there is nothing else here (services/trip_terms.py).
+    courier_loss = kind('courier_write_off') - kind('courier_adjust')
+    # Qi Card's fees on withdrawals above what people were charged for them.
+    transfer_loss = kind('transfer_loss') - kind('transfer_gain')
     return {'commission': commission, 'installment_fee': fee, 'coupons': coupons,
-            'net': commission + fee - coupons}
+            'courier_loss': courier_loss, 'transfer_loss': transfer_loss,
+            'net': commission + fee - coupons - courier_loss - transfer_loss}
 
 
 # ------------------------------------------------------------------ snapshots

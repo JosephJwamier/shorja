@@ -18,3 +18,31 @@ def iqd(value):
         return '{:,.0f}'.format(Decimal(value or 0))
     except (InvalidOperation, TypeError, ValueError):
         return value
+
+
+@register.filter
+def iqd_abs(value):
+    """For an amount whose word beside it already says which way it goes."""
+    try:
+        return iqd(abs(Decimal(value or 0)))
+    except (InvalidOperation, TypeError, ValueError):
+        return value
+
+
+@register.filter
+def days_ar(value):
+    """6 → «6 أيام»، 2 → «يومين»، 15 → «15 يوماً»."""
+    from core.inbox.queues import _count_ar
+    try:
+        return _count_ar(int(value), 'يوم', 'يومين', 'أيام', 'يوماً')
+    except (TypeError, ValueError):
+        return value
+
+
+@register.filter
+def orders_ar(value):
+    from core.inbox.queues import _count_ar
+    try:
+        return _count_ar(int(value), 'طلب واحد', 'طلبان', 'طلبات', 'طلباً')
+    except (TypeError, ValueError):
+        return value

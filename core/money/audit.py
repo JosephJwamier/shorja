@@ -19,9 +19,11 @@ VERBS = {0: 'أنشأ', 1: 'عدّل', 2: 'حذف', 3: 'اطّلع على'}
 CATEGORIES = {
     'money': ('المال', ('withdrawalrequest', 'walletcorrection', 'transferbatch', 'moneysnapshot',
                         'wallet', 'depositrequest', 'transaction', 'installmentplan',
-                        'storecoupon')),
+                        'storecoupon', 'cashsettlement', 'tripdue', 'withdrawalfee')),
     'people': ('الناس والمتاجر', ('user', 'storebadge', 'userstore', 'report', 'staffnote')),
     'orders': ('الطلبات والنزاعات', ('dispute', 'reservation', 'deliveryorder')),
+    'delivery': ('شركات التوصيل', ('deliverycompany', 'deliveryrate', 'cashsettlement',
+                                     'deliverytransfer', 'dispatchsettings')),
 }
 
 
@@ -53,11 +55,15 @@ def _added_text(changes, field):
     return (new[len(old):] if new.startswith(old) else new).strip()
 
 
+PLAIN = {None: 'فارغ', '': 'فارغ', 'None': 'فارغ', 'True': 'نعم', 'False': 'لا'}
+
+
 def _label(model, field, value):
+    plain = PLAIN.get(value, value) if isinstance(value, (str, type(None))) else value
     try:
-        return dict(model._meta.get_field(field).flatchoices).get(value, value)
+        return dict(model._meta.get_field(field).flatchoices).get(value, plain)
     except Exception:
-        return value
+        return plain
 
 
 def _generic(entry, model, obj_label):
@@ -128,9 +134,9 @@ def _batch(entry, obj, changes):
     if entry.action == 0:
         return f'أنشأ {{who}} قائمة التحويل #{obj.pk}', ''
     if new == 'paid':
-        total = sum((w.amount for w in obj.withdrawals.all()), Decimal('0'))
+        total = sum((w.net for w in obj.withdrawals.all()), Decimal('0'))
         return (f'علّم {{who}} قائمة التحويل #{obj.pk} محوَّلة ({_iqd(total)})',
-                f'رقم عملية البنك {obj.bank_reference}')
+                f'رقم عملية البنك {obj.bank_reference}، وعمولة كي كارد {_iqd(obj.bank_fee or 0)}')
     if new == 'cancelled':
         return f'ألغى {{who}} قائمة التحويل #{obj.pk}', ''
     return None
@@ -157,7 +163,7 @@ def _user(entry, obj, changes):
     _o, staff = _pair(changes, 'is_staff')
     if staff in ('True', 'true', '1'):
         return f'جعل {{who}} {label} موظفاً في اللوحة', ''
-    if staff in ('False', 'false', '0'):
+    if staff in ('False', 'false', '0') and _o in ('True', 'true', '1'):
         return f'أخرج {{who}} {label} من موظفي اللوحة', ''
     return None
 
@@ -206,14 +212,64 @@ def _coupon(entry, obj, changes):
     return None
 
 
+def _courier(entry, obj, changes):
+    if obj is None:
+        return None
+    what = f'{obj.get_kind_display()} ({_iqd(obj.amount)}) لشركة «{obj.company.name}»'
+    if entry.action == 0 and obj.kind in obj.AUTO_KINDS:
+        return f'أضاف النظام {what}', obj.reference
+    if entry.action == 0:
+        return f'سجّل {{who}} {what}', obj.notes
+    _old, status = _pair(changes, 'status')
+    if status == 'applied':
+        return f'أكّد {{who}} {what}', obj.decision_note
+    if status == 'rejected':
+        return f'رفض {{who}} {what}', obj.decision_note
+    _old, ack = _pair(changes, 'company_ack')
+    if ack == 'disputed':
+        return f'اعترضت شركة «{obj.company.name}» على {what}', obj.company_note
+    if ack == 'resolved':
+        return f'عالج {{who}} اعتراضاً على {what}', obj.decision_note
+    return None
+
+
+def _withdrawal_fee(entry, obj, changes):
+    if obj is None:
+        return None
+    if entry.action == 0:
+        return 'بدأ النظام بلا عمولة على السحب', ''
+    said = []
+    for field, name, unit in (('fixed', 'المبلغ الثابت', ' د.ع'), ('percent', 'النسبة', '%')):
+        if field in changes:
+            old, new = (f'{Decimal(v).normalize():,f}{unit}' for v in _pair(changes, field))
+            said.append(f'{name} {old} ← {new}')
+    return ('غيّر {who} عمولة كي كارد على السحب: ' + '، '.join(said), '') if said else None
+
+
+def _due(entry, obj, changes):
+    """Staff decide one thing about a fee a seller owes: to forgive it."""
+    if obj is None or 'waived' not in changes or not obj.waived:
+        return None
+    return f'أسقط {{who}} أجرة توصيل مستحقة عن {_name(obj.user)}: {_iqd(obj.waived)}', obj.waived_note
+
+
+def _moved(entry, obj, changes):
+    if obj is None or entry.action != 0:
+        return None
+    return (f'نقل {{who}} طلب التوصيل #{obj.order_id} من «{obj.from_company or "—"}» إلى «{obj.to_company}»',
+            obj.reason)
+
+
 SPECIAL = {
     'withdrawalrequest': _withdrawal, 'walletcorrection': _correction, 'transferbatch': _batch,
     'moneysnapshot': _snapshot, 'user': _user, 'storebadge': _badge, 'dispute': _dispute,
-    'storecoupon': _coupon,
+    'storecoupon': _coupon, 'cashsettlement': _courier, 'deliverytransfer': _moved, 'tripdue': _due,
+    'withdrawalfee': _withdrawal_fee,
 }
 RELATED = {
     'withdrawalrequest': ('user',), 'walletcorrection': ('user',), 'storebadge': ('store',),
     'transferbatch': (), 'moneysnapshot': (), 'user': (), 'dispute': (), 'storecoupon': ('store',),
+    'cashsettlement': ('company',), 'deliverytransfer': ('from_company', 'to_company'), 'tripdue': ('user',), 'withdrawalfee': (),
 }
 
 
@@ -286,7 +342,7 @@ def about_person(person):
     """Every row whose subject is this person: the account, its wallet, its
     money requests and corrections, its store and badges, its disputes."""
     from core.models import (
-        Dispute, StoreBadge, UserStore, Wallet, WalletCorrection, WithdrawalRequest,
+        Dispute, StoreBadge, TripDue, UserStore, Wallet, WalletCorrection, WithdrawalRequest,
     )
 
     store_ids = list(UserStore.objects.filter(user=person).values_list('pk', flat=True))
@@ -294,6 +350,7 @@ def about_person(person):
             | _on('core.wallet', Wallet.objects.filter(user=person).values_list('pk', flat=True))
             | _on('core.withdrawalrequest', WithdrawalRequest.objects.filter(user=person).values_list('pk', flat=True))
             | _on('core.walletcorrection', WalletCorrection.objects.filter(user=person).values_list('pk', flat=True))
+            | _on('core.tripdue', TripDue.objects.filter(user=person).values_list('pk', flat=True))
             | _on('core.userstore', store_ids)
             | _on('core.storebadge', StoreBadge.objects.filter(store_id__in=store_ids).values_list('pk', flat=True))
             | _on('core.dispute', Dispute.objects.filter(Q(complainant=person) | Q(defendant=person))

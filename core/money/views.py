@@ -12,7 +12,7 @@ from decimal import Decimal, InvalidOperation
 from django.contrib import admin, messages
 from django.core.exceptions import PermissionDenied
 from django.core.paginator import Paginator
-from django.db.models import Count, Sum
+from django.db.models import Count, F, Min, Sum
 from django.db.models.functions import Coalesce
 from django.http import HttpResponse
 from django.shortcuts import get_object_or_404, redirect
@@ -22,8 +22,8 @@ from django.utils import timezone
 
 from core.admin_nav import can_open
 
-from . import audit, books, corrections, monthly, risk, transfers
-from .models import MoneySnapshot, TransferBatch, WalletCorrection
+from . import audit, books, corrections, dues, monthly, risk, transfers, withdraw_fees
+from .models import MoneySnapshot, TransferBatch, TripDue, WalletCorrection, WithdrawalFee
 from .xlsx import XLSX_MIME
 
 logger = logging.getLogger(__name__)
@@ -135,7 +135,8 @@ def transfers_view(request):
     """The open list and the pending withdrawals that may join it.
 
     GET ?download=1: the open list as the bank's Excel file.
-    POST do=add (pick=<id>…, note_<id>) | remove (withdrawal) | cancel | pay (bank_reference)."""
+    POST do=add (pick=<id>…, note_<id>) | remove (withdrawal) | cancel | pay (bank_reference, bank_fee)
+    | fee (fixed, percent): what Qi Card takes from the withdrawals asked for from now on."""
     from core.models import WithdrawalRequest
     from core.services.withdrawals import withdrawal_refusal
 
@@ -164,11 +165,14 @@ def transfers_view(request):
                 transfers.cancel(batch)
                 messages.success(request, 'أُلغيت القائمة وعادت طلباتها إلى المعلّقة.')
             elif do == 'pay' and batch is not None:
-                transfers.pay(batch, request.user, request.POST.get('bank_reference'))
+                transfers.pay(batch, request.user, request.POST.get('bank_reference'), request.POST.get('bank_fee'))
                 messages.success(request, 'عُلّمت القائمة #%d محوَّلة، ووصل كل صاحب طلب إشعاره.' % batch.pk)
+            elif do == 'fee':
+                rates = withdraw_fees.change(request.POST.get('fixed'), request.POST.get('percent'))
+                messages.success(request, 'عمولة كي كارد على السحب صارت: %s. تسري على ما يُطلب من الآن.' % rates)
             else:
                 messages.error(request, 'إجراء غير معروف.')
-        except transfers.BatchRefused as e:
+        except (transfers.BatchRefused, withdraw_fees.FeeRefused) as e:
             messages.error(request, str(e))
         return redirect('admin-money-transfers')
 
@@ -181,11 +185,17 @@ def transfers_view(request):
               .select_related('user').order_by('created_at')):
         waiting.append({'w': w, 'flags': risk.flags(w), 'refusal': withdrawal_refusal(w.user)})
     recent = (TransferBatch.objects.exclude(status=TransferBatch.STATUS_OPEN)
-              .annotate(n=Count('withdrawals'), total=Coalesce(Sum('withdrawals__amount'), Decimal('0')))
+              .annotate(n=Count('withdrawals'), fees=Coalesce(Sum('withdrawals__fee'), Decimal('0')),
+                        total=Coalesce(Sum('withdrawals__amount'), Decimal('0')) - F('fees'))
               .select_related('created_by', 'paid_by')[:10])
+    example = Decimal('100000')
+    example_fee = withdraw_fees.quote(example)
     context = {
         'batch': batch, 'in_batch': in_batch,
-        'batch_total': sum((r['w'].amount for r in in_batch), Decimal('0')),
+        'batch_total': transfers.sent([r['w'] for r in in_batch]),
+        'batch_fees': transfers.charged([r['w'] for r in in_batch]),
+        'rates': WithdrawalFee.current(), 'example': example, 'example_fee': example_fee,
+        'example_net': example - example_fee,
         'blocked': any(r['blockers'] for r in in_batch),
         'waiting': waiting, 'recent': recent,
         'card_money_locked': risk.card_money_locked(),
@@ -270,6 +280,53 @@ def corrections_view(request):
         'sources': WalletCorrection.SOURCE_CHOICES,
     }
     return _page(request, 'admin/money/corrections.html', 'قيود التصحيح', context)
+
+
+# ---------------------------------------------------------------- what people owe
+
+def dues_view(request):
+    """?person=<id> &company=<id> &state=closed &page=N. POST due, note: forgives it."""
+    _require(request, 'core.view_moneysnapshot')
+    from core.models import DeliveryCompany, User
+
+    if request.method == 'POST':
+        due = get_object_or_404(TripDue, pk=request.POST.get('due'))
+        try:
+            due = dues.waive(due, by=request.user, note=request.POST.get('note'))
+            messages.success(request, 'أُسقط {:,.0f} د.ع عن {}.'.format(due.waived, due.user))
+        except dues.DueRefused as e:
+            messages.error(request, str(e))
+        return redirect(request.get_full_path())
+
+    def picked(model, name):
+        raw = request.GET.get(name) or ''
+        return model.objects.filter(pk=int(raw)).first() if raw.isdigit() else None
+    person, company = picked(User, 'person'), picked(DeliveryCompany, 'company')
+    closed = request.GET.get('state') == 'closed'
+    rows = TripDue.objects.filter(settled_at__isnull=not closed)
+    if person:
+        rows = rows.filter(user=person)
+    if company:
+        rows = rows.filter(order__company=company)
+    everyone = TripDue.objects.aggregate(**{
+        k: Coalesce(Sum(k), Decimal('0')) for k in ('paid', 'cash', 'waived')})
+
+    def by(*fields):
+        return dues.open_dues().order_by().values(*fields).annotate(
+            left=Sum(F('amount') - F('paid')), n=Count('pk'), oldest=Min('created_at')).order_by('-left')
+    people = by('user', 'user__username')
+    only = (f'person={person.pk}&' if person else '') + (f'company={company.pk}&' if company else '')
+    context = {
+        'open_total': dues.total(dues.open_dues()), 'people_count': len(people), 'people': people[:50],
+        'companies': by('order__company', 'order__company__name'),
+        'collected': everyone['paid'], 'cash': everyone['cash'], 'waived': everyone['waived'],
+        'page': Paginator(rows.select_related('user', 'order__company', 'order__reservation__item', 'waived_by'), 50)
+                .get_page(request.GET.get('page')),
+        'closed': closed, 'person': person, 'company': company,
+        'only': only, 'query': only + ('state=closed&' if closed else ''),
+        'can_waive': corrections.can_write(request.user),
+    }
+    return _page(request, 'admin/money/dues.html', 'أجور توصيل على البائعين', context)
 
 
 # ---------------------------------------------------------------- the month

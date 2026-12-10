@@ -130,7 +130,7 @@ def test_content_sees_items_reels_and_the_reports_on_them():
 def test_delivery_sees_orders_companies_and_the_tariff():
     user = staff('nav_del', DELIVERY)
     for table in ('core/deliveryorder', 'core/deliverybatch', 'core/deliverycompany',
-                  'core/deliveryrate', 'core/cashsettlement'):
+                  'core/deliveryrate', 'core/cashsettlement', 'delivery/dispatch'):
         assert opens(user, table), table
     for table in ('core/withdrawalrequest', 'core/item', 'core/report'):
         assert not opens(user, table), table

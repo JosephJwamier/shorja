@@ -1,0 +1,93 @@
+{% extends 'admin/base.html' %}
+{% load admin_money %}
+
+{% comment %}
+أجور توصيل على بائعين، يأخذها منهم سائقو شركات التوصيل نقداً (core/money/dues.py).
+{% endcomment %}
+
+{% block title %}أجور توصيل على البائعين | {{ site_title }}{% endblock %}
+{% block extrahead %}{{ block.super }}{% include 'admin/people/_style.html' %}{% endblock %}
+{% block branding %}{% include "unfold/helpers/site_branding.html" %}{% endblock %}
+
+{% block content %}
+{% with card="pp-card border border-base-200 dark:border-base-700 bg-white dark:bg-base-800 p-5" sub="text-xs text-font-subtle-light dark:text-font-subtle-dark" %}
+<div class="flex flex-col gap-6">
+
+  <div class="{{ card }}">
+    <h1 class="text-lg font-semibold">أجور توصيل على البائعين</h1>
+    <p class="{{ sub }} mt-1 mb-4">أجور وُضعت على بائعين عادت إليهم بضاعتهم. يأخذها السائق من البائع نقداً حين يعيد إليه البضاعة، والمنصة لا تدفعها عنه. ومن لم يدفع للسائق تُؤخذ من محفظته، وما لا تكفيه من أول شحن أو بيعة له.</p>
+    <div class="grid grid-cols-1 lg:grid-cols-3 gap-6">
+      <dl class="pp-money"><dt>لم تُدفع بعد</dt><dd class="pp-num text-lg font-semibold">{{ open_total|iqd }} د.ع</dd></dl>
+      <dl class="pp-money"><dt>على</dt><dd class="pp-num text-lg font-semibold">{% if not people_count %}لا أحد{% elif people_count == 1 %}بائع واحد{% elif people_count == 2 %}بائعَين{% elif people_count < 11 %}{{ people_count }} بائعين{% else %}{{ people_count }} بائعاً{% endif %}</dd></dl>
+      <dl class="pp-money"><dt>دُفع منذ البداية</dt><dd class="pp-num text-lg font-semibold">{{ collected|iqd }} د.ع{% if cash or waived %} <span class="{{ sub }}">{% if cash %}منه نقداً للشركات {{ cash|iqd }}{% endif %}{% if cash and waived %}، {% endif %}{% if waived %}وأُسقط {{ waived|iqd }}{% endif %}</span>{% endif %}</dd></dl>
+    </div>
+  </div>
+
+  {% if people %}
+  <div class="grid grid-cols-1 lg:grid-cols-2 gap-6">
+    <div class="{{ card }}">
+      <h2 class="text-sm font-semibold mb-3">على من</h2>
+      <table class="pp-table">
+        <tr><th>البائع</th><th>عليه</th><th>رحلات</th><th>أقدمها</th></tr>
+        {% for p in people %}
+        <tr><td><a class="text-primary-600" href="{% url 'admin-person' p.user %}">{{ p.user__username }}</a></td>
+          <td class="pp-num">{{ p.left|iqd }} د.ع</td><td>{{ p.n }}</td><td>منذ {{ p.oldest|timesince }}</td></tr>
+        {% endfor %}
+      </table>
+    </div>
+    <div class="{{ card }}">
+      <h2 class="text-sm font-semibold mb-3">لأي شركة</h2>
+      <table class="pp-table">
+        <tr><th>الشركة</th><th>لها</th><th>رحلات</th><th>أقدمها</th></tr>
+        {% for c in companies %}
+        <tr><td><a class="text-primary-600" href="?company={{ c.order__company }}">{{ c.order__company__name }}</a></td>
+          <td class="pp-num">{{ c.left|iqd }} د.ع</td><td>{{ c.n }}</td><td>منذ {{ c.oldest|timesince }}</td></tr>
+        {% endfor %}
+      </table>
+    </div>
+  </div>
+  {% endif %}
+
+  <div class="{{ card }}">
+    <div class="flex flex-wrap gap-2 items-center mb-3">
+      <h2 class="text-sm font-semibold">{% if closed %}المغلقة{% else %}التي لم تُدفع{% endif %}{% if person %} على {{ person }}{% endif %}{% if company %} لشركة {{ company.name }}{% endif %}</h2>
+      <a class="pp-chip" href="?{{ only }}{% if not closed %}state=closed{% endif %}">{% if closed %}اعرض التي لم تُدفع{% else %}اعرض المغلقة{% endif %}</a>
+      {% if person or company %}<a class="pp-chip" href="?">الكل</a>{% endif %}
+    </div>
+    {% if page.object_list %}
+    <table class="pp-table">
+      <tr><th>#</th><th>على من</th><th>لشركة</th><th>عن ماذا</th><th>المبلغ</th><th>دُفع</th><th>الباقي</th><th>منذ</th><th></th></tr>
+      {% for d in page.object_list %}
+      <tr id="d{{ d.pk }}">
+        <td>{{ d.pk }}</td>
+        <td><a class="text-primary-600" href="{% url 'admin-person' d.user_id %}">{{ d.user }}</a></td>
+        <td>{{ d.order.company.name|default:"—" }}</td>
+        <td>{{ d.trip }}<div class="{{ sub }}">حجز #{{ d.order.reservation_id }}: {{ d.order.reservation.item.title }}</div></td>
+        <td class="pp-num">{{ d.amount|iqd }}</td>
+        <td class="pp-num">{{ d.paid|iqd }}{% if d.cash %}<div class="{{ sub }}">نقداً للشركة{% if d.cash != d.paid %} {{ d.cash|iqd }}{% endif %}</div>{% endif %}</td>
+        <td class="pp-num font-semibold">{% if d.waived %}<span class="pp-chip">أُسقط {{ d.waived|iqd }}</span>{% else %}{{ d.left|iqd }}{% endif %}</td>
+        <td>{{ d.created_at|date:"Y-m-d" }}{% if d.settled_at %}<div class="{{ sub }}">أُغلقت {{ d.settled_at|date:"Y-m-d" }}</div>{% endif %}</td>
+        <td>
+          {% if d.waived %}<span class="{{ sub }}">{{ d.waived_by|default:"—" }}: {{ d.waived_note }}</span>
+          {% elif not d.settled_at and can_waive %}
+          <form method="post" class="flex gap-2">{% csrf_token %}<input type="hidden" name="due" value="{{ d.pk }}">
+            <input class="pp-input" name="note" required maxlength="500" placeholder="سبب الإسقاط" aria-label="سبب إسقاط الأجرة #{{ d.pk }}" style="min-width:150px">
+            <button class="pp-btn pp-plain" onclick="return confirm('إسقاط {{ d.left|iqd }} د.ع عن {{ d.user|escapejs }}؟ لن تأخذها شركة التوصيل.')">أسقط</button>
+          </form>{% endif %}
+        </td>
+      </tr>
+      {% endfor %}
+    </table>
+    {% if page.paginator.num_pages > 1 %}
+    <div class="flex gap-3 mt-3 text-sm">
+      {% if page.has_previous %}<a class="text-primary-600" href="?{{ query }}page={{ page.previous_page_number }}">السابقة</a>{% endif %}
+      <span class="{{ sub }}">{{ page.number }} من {{ page.paginator.num_pages }}</span>
+      {% if page.has_next %}<a class="text-primary-600" href="?{{ query }}page={{ page.next_page_number }}">التالية</a>{% endif %}
+    </div>
+    {% endif %}
+    {% else %}<p class="{{ sub }}">لا شيء.</p>{% endif %}
+  </div>
+
+</div>
+{% endwith %}
+{% endblock %}

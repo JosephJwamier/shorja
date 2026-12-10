@@ -28,6 +28,7 @@
           {% if person.is_active %}<span class="pp-chip pp-chip-green">نشط</span>{% else %}<span class="pp-chip pp-chip-red">موقوف</span>{% endif %}
           {% if person.is_superuser %}<span class="pp-chip">مدير</span>{% elif person.is_staff %}<span class="pp-chip">موظف</span>{% endif %}
           {% if person.identity_verified %}<span class="pp-chip pp-chip-green">هوية موثّقة</span>{% endif %}
+          {% if money.due %}<span class="pp-chip pp-chip-red">عليه أجور توصيل {{ money.due|iqd }} د.ع</span>{% endif %}
           {% if store %}<a href="{% url 'admin-store' store.pk %}" class="pp-chip">متجر: {{ store.name }}</a>{% endif %}
         </div>
       </div>
@@ -93,6 +94,11 @@
           <dd class="pp-num">{{ money.held|iqd }} د.ع <span class="{{ sub }}">({{ money.held_count }} طلب)</span></dd>
         {% endif %}
         <dt>متاح للشراء</dt><dd class="pp-num">{{ money.available|iqd }} د.ع</dd>
+        {% if money.due %}
+          <dt>أجور توصيل عليه للشركات</dt>
+          <dd class="pp-num pp-red">{% if due_link %}<a href="{{ due_link }}">{{ money.due|iqd }} د.ع</a>{% else %}{{ money.due|iqd }} د.ع{% endif %}</dd>
+          <div class="{{ sub }}" style="margin-top:-6px">يدفعها نقداً للسائق، وإن لم يدفع فمن محفظته</div>
+        {% endif %}
       </dl>
       <dl class="pp-money">
         <dt>يُسحب الآن</dt><dd class="pp-num pp-green">{{ money.withdrawable|iqd }} د.ع</dd>

@@ -21,7 +21,7 @@
     {% if batch %}
     <div class="flex items-start justify-between gap-4 flex-wrap mb-3">
       <div>
-        <h1 class="text-lg font-semibold">قائمة التحويل #{{ batch.pk }} — {{ in_batch|length }} طلب، المجموع <span class="pp-num">{{ batch_total|iqd }}</span> د.ع</h1>
+        <h1 class="text-lg font-semibold">قائمة التحويل #{{ batch.pk }} — {{ in_batch|length }} طلب، يُحوَّل <span class="pp-num">{{ batch_total|iqd }}</span> د.ع</h1>
         <p class="{{ sub }} mt-1">أنشأها {{ batch.created_by|default:"—" }} في {{ batch.created_at|date:"Y-m-d H:i" }}. ما دامت مفتوحة فطلباتها عند البنك: لا يلغيها أصحابها، ولا يُقرَّر أحدها وحده.</p>
       </div>
       <div class="flex gap-2 flex-wrap">
@@ -36,7 +36,7 @@
       </div>
     </div>
     <table class="pp-table">
-      <tr><th>#</th><th>المستخدم</th><th>اسم صاحب الحساب</th><th>رقم الحساب</th><th>المبلغ</th><th>الموافقة</th><th></th></tr>
+      <tr><th>#</th><th>المستخدم</th><th>اسم صاحب الحساب</th><th>رقم الحساب</th><th>السحب</th><th>عمولة كي كارد</th><th>يُحوَّل له</th><th>الموافقة</th><th></th></tr>
       {% for r in in_batch %}
       <tr>
         <td>{{ r.w.pk }}</td>
@@ -44,6 +44,8 @@
         <td>{{ r.w.holder_name|default:"—" }}</td>
         <td dir="ltr" class="pp-num">{{ r.w.account_number|default:"—" }}</td>
         <td class="pp-num">{{ r.w.amount|iqd }}</td>
+        <td class="pp-num">{{ r.w.fee|iqd }}</td>
+        <td class="pp-num font-semibold">{{ r.w.net|iqd }}</td>
         <td>{{ r.w.first_approved_by|default:"—" }}
           {% if r.w.risk_note %}<div class="tr-flag">رغم التنبيه: {{ r.w.risk_note }}</div>{% endif %}
           {% for b in r.blockers %}<div class="pp-red text-xs mt-1">✕ {{ b }}</div>{% endfor %}
@@ -55,12 +57,25 @@
     <form method="post" class="flex gap-2 items-end flex-wrap mt-4" onsubmit="return confirm('حوّل البنك كل طلبات القائمة؟ سيُخصم كل مبلغ من محفظة صاحبه ويُحذف رقم حسابه.')">
       {% csrf_token %}<input type="hidden" name="do" value="pay">
       <label class="text-sm">رقم عملية البنك<input class="pp-input" name="bank_reference" dir="ltr" required style="min-width:240px"></label>
+      <label class="text-sm">ما أخذته كي كارد عن القائمة كلها (د.ع)<input class="pp-input pp-num" name="bank_fee" inputmode="decimal" dir="ltr" required value="{{ batch_fees|iqd }}"></label>
       <button class="pp-btn pp-primary" {% if blocked %}disabled style="opacity:.5"{% endif %}>حوّلها البنك — علّم الكل «حُوِّل»</button>
     </form>
+    <p class="{{ sub }} mt-2">خُصم من أصحاب الطلبات {{ batch_fees|iqd }} د.ع. إن أخذت كي كارد غيره فاكتب ما أخذته فعلاً: الفرق على حساب المنصة أو له، ويظهر في التسوية اليومية. وإن تكرّر فغيّر العمولة أدناه.</p>
     {% else %}
     <h1 class="text-lg font-semibold">قائمة تحويل اليوم</h1>
     <p class="{{ sub }} mt-1">لا قائمة مفتوحة. اختر من السحوبات المعلّقة أدناه ما ستحوّله اليوم.</p>
     {% endif %}
+  </div>
+
+  {# ------------------------------------------------------- the fee #}
+  <div class="{{ card }}">
+    <h2 class="text-sm font-semibold mb-1">عمولة كي كارد على السحب: {{ rates }}</h2>
+    <p class="{{ sub }} mb-3">تُخصم من مبلغ التاجر، ويراها قبل أن يطلب. {% if rates.fixed or rates.percent %}من سحب {{ example|iqd }} تأخذ {{ example_fee|iqd }}، فيصله {{ example_net|iqd }}.{% else %}<b class="pp-red">لم تُكتب بعد: ما تأخذه كي كارد تتحمّله المنصة.</b>{% endif %} غيّرها حين تغيّرها كي كارد: تسري على ما يُطلب بعدها، والطلبات المعلّقة تبقى على عمولتها.</p>
+    <form method="post" class="flex gap-2 items-end flex-wrap" onsubmit="return confirm('عمولة كل سحب يُطلب من الآن: ' + this.fixed.value + ' د.ع و' + this.percent.value + '٪ من المبلغ؟')">{% csrf_token %}<input type="hidden" name="do" value="fee">
+      <label class="text-sm">مبلغ ثابت على كل سحب (د.ع)<input class="pp-input pp-num" name="fixed" inputmode="decimal" dir="ltr" required value="{{ rates.fixed|iqd }}"></label>
+      <label class="text-sm">نسبة من المبلغ (%)<input class="pp-input pp-num" name="percent" inputmode="decimal" dir="ltr" required value="{{ rates.percent_text }}"></label>
+      <button class="pp-btn pp-plain">احفظ العمولة</button>
+    </form>
   </div>
 
   {# ------------------------------------------------------- pending #}
@@ -73,13 +88,14 @@
     {% if waiting %}
     <form method="post">{% csrf_token %}<input type="hidden" name="do" value="add">
       <table class="pp-table">
-        <tr><th></th><th>#</th><th>المستخدم</th><th>المبلغ</th><th>صاحب الحساب</th><th>منذ</th><th>تنبيهات</th></tr>
+        <tr><th></th><th>#</th><th>المستخدم</th><th>السحب</th><th>يُحوَّل له</th><th>صاحب الحساب</th><th>منذ</th><th>تنبيهات</th></tr>
         {% for r in waiting %}
         <tr>
           <td><input type="checkbox" name="pick" value="{{ r.w.pk }}" {% if r.refusal %}disabled{% endif %}></td>
           <td><a class="text-primary-600" href="{% url 'admin:core_withdrawalrequest_review' r.w.pk %}">{{ r.w.pk }}</a></td>
           <td><a class="text-primary-600" href="{% url 'admin-person' r.w.user_id %}">{{ r.w.user }}</a></td>
           <td class="pp-num">{{ r.w.amount|iqd }}</td>
+          <td class="pp-num">{{ r.w.net|iqd }}</td>
           <td>{{ r.w.holder_name|default:"—" }}</td>
           <td>{{ r.w.created_at|timesince }}</td>
           <td>
@@ -101,9 +117,10 @@
   <div class="{{ card }}">
     <h2 class="text-sm font-semibold mb-3">آخر القوائم</h2>
     <table class="pp-table">
-      <tr><th>#</th><th>الحالة</th><th>الطلبات</th><th>المجموع</th><th>رقم عملية البنك</th><th>علّمها</th><th>متى</th></tr>
+      <tr><th>#</th><th>الحالة</th><th>الطلبات</th><th>حُوِّل</th><th>عمولة كي كارد</th><th>رقم عملية البنك</th><th>علّمها</th><th>متى</th></tr>
       {% for b in recent %}
       <tr><td>{{ b.pk }}</td><td>{{ b.get_status_display }}</td><td class="pp-num">{{ b.n }}</td><td class="pp-num">{{ b.total|iqd }}</td>
+        <td class="pp-num">{% if b.status == 'paid' %}{{ b.bank_fee|default:0|iqd }}{% if b.bank_fee is not None and b.bank_fee != b.fees %}<div class="{{ sub }}">خُصم من أصحابها {{ b.fees|iqd }}</div>{% endif %}{% else %}—{% endif %}</td>
         <td dir="ltr">{{ b.bank_reference|default:"—" }}</td><td>{{ b.paid_by|default:"—" }}</td><td>{{ b.paid_at|default:b.created_at|date:"Y-m-d H:i" }}</td></tr>
       {% endfor %}
     </table>

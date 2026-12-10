@@ -45,7 +45,7 @@
         <tr><td>أرصدة المحافظ (الناس وشركات التوصيل)</td><td class="pp-num">{{ pos.wallets|iqd }}</td></tr>
         <tr><td>حساب المنصة (عمولاتها، ناقص ما دفعته للكوبونات)</td><td class="pp-num">{{ pos.platform|iqd }}</td></tr>
         <tr><td>المحجوز في الضمان
-          {% if pos.escrow_parts %}<div class="{{ sub }}">طلبات {{ pos.escrow_parts.orders|iqd }} · جملة {{ pos.escrow_parts.wholesale|iqd }} · عرابين مزادات {{ pos.escrow_parts.auctions|iqd }}</div>{% endif %}
+          {% if pos.escrow_parts %}<div class="{{ sub }}">طلبات {{ pos.escrow_parts.orders|iqd }} · جملة {{ pos.escrow_parts.wholesale|iqd }} · عرابين مزادات {{ pos.escrow_parts.auctions|iqd }}{% if pos.escrow_parts.trips %} · أجور إرجاع لم تصل بضاعتها {{ pos.escrow_parts.trips|iqd }}{% endif %}</div>{% endif %}
         </td><td class="pp-num">{{ pos.escrow|iqd }}</td></tr>
         <tr><td>ناقص: نقد عند شركات التوصيل لم يُسلَّم بعد</td><td class="pp-num">−{{ pos.courier_cash|iqd }}</td></tr>
         <tr><td class="font-semibold">المجموع</td><td class="pp-num font-semibold">{{ pos.expected|iqd }}</td></tr>
@@ -66,7 +66,7 @@
         <tr><td class="font-semibold">الصافي</td><td></td><td class="pp-num font-semibold">{{ flows.net|iqd }}</td></tr>
       </table>
       <div class="mt-3 text-sm">
-        <div>كسبت المنصة: عمولات {{ flows.earned.commission|iqd }}، ورسوم تقسيط {{ flows.earned.installment_fee|iqd }}، ودفعت كوبونات {{ flows.earned.coupons|iqd }}. الصافي <b class="pp-num">{{ flows.earned.net|iqd }}</b>.</div>
+        <div>كسبت المنصة: عمولات {{ flows.earned.commission|iqd }}، ورسوم تقسيط {{ flows.earned.installment_fee|iqd }}، ودفعت كوبونات {{ flows.earned.coupons|iqd }}{% if flows.earned.courier_loss %}، وتحمّلت للتوصيل {{ flows.earned.courier_loss|iqd }}{% endif %}{% if flows.earned.transfer_loss > 0 %}، وزادت عليها عمولة كي كارد {{ flows.earned.transfer_loss|iqd }}{% elif flows.earned.transfer_loss < 0 %}، وبقي لها من عمولة السحب {{ flows.earned.transfer_loss|iqd_abs }}{% endif %}. الصافي <b class="pp-num">{{ flows.earned.net|iqd }}</b>.</div>
         {% if flows.bank_only.reversed_count %}
         <div class="pp-red mt-2">أعادت البوابة {{ flows.bank_only.reversed_count }} دفعة ({{ flows.bank_only.reversed_amount|iqd }}) بعد أن صارت رصيداً: البنك نقص والمحافظ لم تنقص. صحّحها بقيد تصحيح.</div>
         {% endif %}

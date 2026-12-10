@@ -25,6 +25,8 @@ DEFAULT_SLA_HOURS = {
     'reports': 24,
     'deliveries_pickup': 24,
     'deliveries_transit': 72,
+    # طلب مع شركة أوقفتها الإدارة: لا تراه ولا تستطيع إكماله حتى يُنقل.
+    'deliveries_stranded': 1,
     # مهلة السماح بعد وعد البائع (ABROAD_LATE_GRACE_DAYS × 24). الوقت هنا
     # يُقاس من abroad_due_at لا من الدفع: لكل طلب من الخارج مدّته.
     'abroad_late': 7 * 24,
@@ -32,6 +34,11 @@ DEFAULT_SLA_HOURS = {
     # مطابقة مع البنك لم يُفسَّر بعد.
     'corrections': 24,
     'reconciliation': 24,
+    # حسابات شركات التوصيل (core/money/couriers.py): حركة تنتظر من يقرّرها،
+    # واعتراض شركة على حركة، ونقد جمعته ولم تسلّمه منذ ثلاثة أيام.
+    'courier_entries': 24,
+    'courier_disputes': 24,
+    'courier_cash': 72,
 }
 
 # (المفتاح، العنوان، النموذج، المرشّح، حقل الوقت، اسم الرابط، استعلام الرابط)
@@ -57,6 +64,9 @@ CHECKS = [
     ('deliveries_transit', 'توصيل عالق في الطريق', 'DeliveryOrder',
      {'status': 'picked_up'}, 'picked_up_at',
      'admin:core_deliveryorder_changelist', '?status__exact=picked_up'),
+    ('deliveries_stranded', 'توصيل مع شركة موقوفة', 'DeliveryOrder',
+     {'status__in': ('assigned', 'picked_up'), 'company__is_active': False}, 'assigned_at',
+     'admin-dispatch', ''),
     # «ينتظر» = كل طلب من الخارج لم يصل العراق بعد، و«متأخّر» = ما تجاوز
     # وعد بائعه بمهلة السماح، أي صار مشتريه يستطيع الاسترداد.
     ('abroad_late', 'طلبات من الخارج تجاوزت موعدها', 'Reservation',
@@ -67,6 +77,12 @@ CHECKS = [
      {'status': 'pending'}, 'created_at', 'admin-money-corrections', ''),
     ('reconciliation', 'فروق مع البنك بلا تفسير', 'MoneySnapshot',
      {'open_difference': True}, 'taken_at', 'admin-money-day', ''),
+    ('courier_entries', 'حركات حساب توصيل تنتظر قراراً', 'CashSettlement',
+     {'status': 'pending'}, 'created_at', 'admin-money-couriers', ''),
+    ('courier_disputes', 'اعتراضات شركات التوصيل', 'CashSettlement',
+     {'company_ack': 'disputed'}, 'company_ack_at', 'admin-money-couriers', ''),
+    ('courier_cash', 'شركات توصيل لم تسلّم نقدها', 'DeliveryCompany',
+     {'cash_since__isnull': False}, 'cash_since', 'admin-money-couriers', ''),
 ]
 
 

@@ -601,11 +601,40 @@ def notify_dispute_resolved(dispute, reservation, refunded=None):
     action = dispute.resolution_action
     amount = lambda v: '{:,.0f}'.format(v or 0)
     returning = reservation is not None and reservation.status != 'refunded'
-    if action == 'refund_buyer':
-        to_buyer = ('حُسم النزاع "%s" لصالحك. ' % title) + (
-            'ستستلم شركة التوصيل القطعة منك، ثم يعود إليك المبلغ.' if returning
-            else 'عاد إليك %s د.ع.' % amount(refunded))
-        to_seller = 'حُسم النزاع "%s" لصالح المشتري، ويعود إليه المبلغ.' % title
+    # Refused at the door, and the complaint turned down (trip_terms.without_reason).
+    baseless = (action == 'refund_less_deposit' and reservation is not None
+                and not (dispute.outbound_payer or dispute.return_payer)
+                and reservation.delivery_orders.filter(
+                    direction='outbound', status__in=('refused', 'failed')).exists())
+
+    def trips(who):
+        return ' و'.join(filter(None, [
+            'أجرة التوصيل' if dispute.outbound_payer == who else '',
+            'أجرة الإرجاع' if dispute.return_payer == who else '']))
+    if dispute.sends_goods_back:
+        share = {'refund_less_deposit': 'ما دفعتَه إلا العربون',
+                 'partial_refund': '%s د.ع مما دفعتَه' % amount(dispute.refund_amount)}.get(action, 'المبلغ')
+        to_buyer = ('حُسم النزاع "%s"%s. ' % (title, ' لصالحك' if action == 'refund_buyer' else '')) + (
+            'تعود القطعة إلى البائع مع شركة التوصيل، ثم يعود إليك %s.' % share if returning
+            else 'عاد إليك %s د.ع.' % amount(refunded) if refunded else 'لا مبلغ يعود إليك.')
+        if baseless:
+            to_buyer = 'راجعت الإدارة شكواك "%s" ولم تجد فيها سبباً للرفض%s. ' % (
+                title, '، فالعربون للبائع' if reservation.deposit_amount > 0 else '') + (
+                'ويعود إليك الباقي حين تصل القطعة إلى شركة التوصيل.' if returning
+                else 'وعاد إليك %s د.ع.' % amount(refunded) if refunded else 'ولا مبلغ آخر يعود إليك.')
+        to_seller = {
+            'refund_less_deposit': 'حُسم النزاع "%s": تعود إليك القطعة، والعربون لك.',
+            'partial_refund': 'حُسم النزاع "%s": تعود إليك القطعة ومعها جزء من ثمنها.',
+        }.get(action, 'حُسم النزاع "%s" لصالح المشتري: تعود إليك القطعة، ويعود إليه المبلغ.') % title
+        if trips('buyer'):
+            to_buyer += ' وقرّرت الإدارة أن عليك %s، %s.' % (
+                trips('buyer'), 'تُخصم من المبلغ' if returning else 'وقد خُصمت')
+        if trips('seller'):
+            coming = reservation.delivery_orders.filter(
+                direction='return', status__in=('assigned', 'picked_up')).exists()
+            to_seller += ' وقرّرت الإدارة أن عليك %s، %s.' % (
+                trips('seller'), 'تدفعها نقداً لسائق شركة التوصيل حين يعيد إليك القطعة' if coming
+                else 'تُؤخذ من محفظتك')
     elif action == 'partial_refund':
         to_buyer = 'حُسم النزاع "%s": عاد إليك %s د.ع وتبقى القطعة معك.' % (title, amount(refunded))
         to_seller = 'حُسم النزاع "%s": أُعيد للمشتري %s د.ع، وحُرّر لك الباقي.' % (title, amount(refunded))
@@ -889,6 +918,76 @@ def notify_delivery_assigned(delivery_order):
     )
 
 
+def notify_orders_moved(company, order_ids, reason, *, arrived):
+    """Staff moved orders between delivery companies (services.dispatch.transfer):
+    one message to each, not one per order."""
+    if not company or not company.account:
+        return
+    from .inbox.queues import _count_ar
+    count = _count_ar(len(order_ids), 'طلب واحد', 'طلبان', 'طلبات', 'طلباً')
+    if arrived:
+        title, body = 'نُقلت إليكم طلبات توصيل', f'{count} من شركة أخرى. تجدونها في بوابتكم.'
+    else:
+        title = 'نُقلت منكم طلبات توصيل'
+        body = f'{count} إلى شركة أخرى، ولم تعد في بوابتكم. السبب: {bidi_isolate(reason)}'
+    notify_push(company.account, title, body, data={
+        'type': 'general', 'delivery_order_ids': ','.join(str(i) for i in order_ids[:50])})
+
+
+def notify_due_opened(due, home=False):
+    """A trip's fee is on a seller (core/money/dues.py): the courier takes it in
+    cash, unless the goods are `home` already."""
+    notify_push(
+        due.user, 'عليك أجرة توصيل %s د.ع' % '{:,.0f}'.format(due.amount),
+        f'{due.trip} عن "{bidi_isolate(due.order.reservation.item.title)}" عليك. ' + (
+            'تُؤخذ من محفظتك، وما لا تكفيه من أول شحن أو أول بيعة يصلك ثمنها.' if home
+            else 'ادفعها نقداً لسائق شركة التوصيل حين يعيد إليك القطعة.'),
+        data={'type': 'general', 'reservation_id': str(due.order.reservation_id)})
+
+
+def notify_due_collected(user, taken, remaining):
+    """What came out of their wallet for delivery fees, and what is left."""
+    notify_push(
+        user, 'دُفعت أجرة توصيل عليك',
+        'استُقطع من محفظتك %s د.ع لشركة التوصيل. %s' % (
+            '{:,.0f}'.format(taken),
+            'بقي عليك %s د.ع.' % '{:,.0f}'.format(remaining) if remaining > 0 else 'لم يبقَ عليك شيء.'),
+        data={'type': 'general', 'screen': 'wallet'})
+
+
+def notify_due_paid_in_cash(user, amount):
+    """The company says they paid it: they hear it, so a wrong one is caught."""
+    notify_push(
+        user, 'سُجّل دفعك لأجرة التوصيل',
+        'سجّلت شركة التوصيل أن سائقها أخذ منك %s د.ع نقداً. إن لم تدفعها فراسل الدعم.' % '{:,.0f}'.format(amount),
+        data={'type': 'general', 'screen': 'wallet'})
+
+
+def notify_due_unpaid(user, amount):
+    """The goods were handed back and the company says they did not pay."""
+    notify_push(
+        user, 'بقيت عليك أجرة توصيل',
+        'أعاد إليك السائق القطعة وسجّل أنك لم تدفع %s د.ع. تُؤخذ من محفظتك، وما لا تكفيه من أول شحن أو بيعة. '
+        'إن كنت دفعتها نقداً فراسل الدعم.' % '{:,.0f}'.format(amount),
+        data={'type': 'general', 'screen': 'wallet'})
+
+
+def notify_refusal_settled(reservation, to_seller, trip):
+    """A refusal with no complaint is settled: what the seller got of the
+    deposit, and that the trip was paid out of it first."""
+    title = bidi_isolate(reservation.item.title)
+    if to_seller > 0:
+        body = f'لم يستلم الزبون "{title}" بلا سبب، ' + (
+            f'فلك من عربونه {to_seller:,.0f} د.ع بعد أجرة التوصيل {trip:,.0f} د.ع.' if trip > 0
+            else f'فعربونه لك: {to_seller:,.0f} د.ع.')
+    elif trip > 0:
+        body = f'لم يستلم الزبون "{title}" بلا سبب، وذهب عربونه أجرةً للتوصيل ({trip:,.0f} د.ع).'
+    else:
+        return
+    notify_push(reservation.item.owner, 'سُوّي طلب مرفوض', body,
+                data={'type': 'general', 'reservation_id': str(reservation.id)})
+
+
 def notify_delivery_arrived(delivery_order):
     """Tell the buyer their order has arrived — they must confirm or refuse receipt"""
     buyer = delivery_order.reservation.buyer
@@ -944,11 +1043,18 @@ def notify_return_pickup_assigned(delivery_order):
     notify_delivery_assigned(delivery_order)
 
 
-def notify_return_refund_released(reservation, amount):
-    """Notify buyer their refund was released after the company confirmed the item's return"""
+def notify_return_refund_released(reservation, amount, trips=0):
+    """Notify buyer their refund was released after the company confirmed the
+    item's return. `trips`: the delivery fees a ruling put on them, taken off."""
     buyer = reservation.buyer
-    subject = "تم استرداد مبلغك"
-    body = f'استلمت شركة التوصيل "{bidi_isolate(reservation.item.title)}" منك، وتم إعادة {amount} إلى محفظتك.'
+    title = bidi_isolate(reservation.item.title)
+    if amount > 0:
+        subject = "تم استرداد مبلغك"
+        body = f'وصل "{title}" إلى شركة التوصيل، وعاد إليك {amount:,.0f} د.ع'
+        body += f' بعد أجرة توصيل {trips:,.0f} د.ع، بقرار الإدارة.' if trips > 0 else '.'
+    else:
+        subject = "أُغلق طلبك"
+        body = f'وصل "{title}" إلى شركة التوصيل، ولا مبلغ يعود إليك عن هذا الطلب.'
 
     notify_push(
         buyer,

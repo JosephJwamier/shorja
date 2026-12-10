@@ -135,12 +135,17 @@ def _platform_income_stats(now, days=30):
             t=Coalesce(Sum('amount'), Decimal('0.00')))['t']
     commission, installment_fee, coupons = (
         total('commission'), total('installment_fee'), total('coupon_subsidy'))
+    # As in core/money/books.platform_earned: the two pages show one number.
+    courier_loss = total('courier_write_off') - total('courier_adjust')
+    transfer_loss = total('transfer_loss') - total('transfer_gain')
     wallet = Wallet.objects.filter(user=platform).first()
     return {
         'commission': commission,
         'installment_fee': installment_fee,
         'coupon_subsidy': coupons,
-        'net': commission + installment_fee - coupons,
+        'courier_loss': courier_loss,
+        'transfer_loss': transfer_loss,
+        'net': commission + installment_fee - coupons - courier_loss - transfer_loss,
         'balance': wallet.balance if wallet else Decimal('0.00'),
     }
 

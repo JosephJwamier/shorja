@@ -115,7 +115,13 @@ async function apiFetchJson(path, options = {}) {
   }
   if (!res.ok) {
     const message = (body && (body.message || body.detail)) || 'حدث خطأ غير متوقع';
-    throw new Error(message);
+    const error = new Error(message);
+    // الحالة والرمز يرافقان الرسالة: 403 برمز not_delivery_company أو
+    // company_inactive يعني أن هذا الحساب لا يعمل في البوابة فيُخرَج، أما
+    // غيره (طلب لم يعد يُستلم، عطل عابر) فرسالة في الشريط فقط.
+    error.status = res.status;
+    error.code = (body && body.code) || '';
+    throw error;
   }
   return body;
 }

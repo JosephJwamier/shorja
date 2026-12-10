@@ -9,23 +9,29 @@ return-triggered refund used by refused deliveries and won disputes.
 """
 from decimal import Decimal
 
+from django.db import transaction
+from django.db.models import Q
 from django.utils import timezone
 
 from .models import (
-    DeliveryBatch, DeliveryCompany, DeliveryOrder, DeliveryRate, Item, Location, Transaction,
+    DeliveryBatch, DeliveryCompany, DeliveryOrder, Item, Location, Transaction,
 )
 from .notifications import (
     notify_delivery_assigned,
+    notify_refusal_settled,
     notify_return_pickup_assigned,
     notify_return_refund_released,
 )
+from .services import dispatch, trip_terms
 from .wallet_utils import (
     cancel_pending_commission, claw_back_release, credit_earnings, refund_to_buyer,
 )
 
 
 def get_active_delivery_company():
-    return DeliveryCompany.objects.filter(is_active=True).first()
+    """Whether any company takes orders now, and the first of them. Which one
+    carries a given order is services.dispatch's to say."""
+    return next(iter(dispatch.companies()), None)
 
 
 def _party_location(user):
@@ -95,9 +101,9 @@ def pickup_governorate(item):
 
 def compute_delivery_fee(reservation):
     """
-    What the active delivery company charges for this reservation's
-    delivery, based on whether the seller and the buyer's delivery address
-    fall in the same governorate. Charged to the buyer in full at
+    What its delivery company (dispatch.company_for, kept on the reservation)
+    charges for this reservation's delivery, based on whether the seller and
+    the buyer's delivery address fall in the same governorate. Charged to the buyer in full at
     ReservationViewSet.complete (via complete_reservation), regardless of
     payment_type — see Reservation.delivery_fee. Returns 0 if there's no
     active company or no delivery address to compare against. Defaults to
@@ -105,8 +111,10 @@ def compute_delivery_fee(reservation):
     location on file to compare — better to not under-charge the buyer
     relative to what the company will actually invoice for.
     """
-    company = get_active_delivery_company()
-    if not company or not reservation.delivery_location_id:
+    if not reservation.delivery_location_id:
+        return Decimal('0.00')
+    company = dispatch.company_for(reservation)
+    if company is None:
         return Decimal('0.00')
 
     from_gov = pickup_governorate(reservation.item)
@@ -138,11 +146,15 @@ def quote_delivery_fee(company, from_governorate, to_governorate, package_size):
     return company.inter_governorate_fee
 
 
-def create_outbound_delivery_order(reservation):
-    """Hand a paid reservation's fulfilment off to the active delivery company."""
+def create_outbound_delivery_order(reservation, company=None):
+    """Hand a paid reservation's fulfilment off to `company`, or to the one
+    dispatch chose for it."""
     item = reservation.item
     pickup, custodian, seller = resolve_pickup(item)
-    company = get_active_delivery_company()
+    if company is None:
+        company = dispatch.company_to_send(reservation)
+    else:
+        dispatch.remember(reservation, company)
 
     dropoff = reservation.delivery_location
 
@@ -167,10 +179,13 @@ def create_outbound_delivery_order(reservation):
     if cash_to_collect > 0:
         cash_due_to_platform = cash_to_collect - reservation.delivery_fee + commission_amount
 
+    bearer, bearer_percent = trip_terms.terms_for(company, 'outbound')
     order = DeliveryOrder.objects.create(
         reservation=reservation,
         direction='outbound',
         company=company,
+        trip_bearer=bearer,
+        trip_bearer_percent=bearer_percent,
         status='assigned',
         from_name=(pickup.contact_person if pickup else seller.username),
         from_phone=(pickup.contact_phone if pickup else seller.phone) or '',
@@ -267,7 +282,7 @@ def combine_deliveries(reservations, company):
             reservation.delivery_fee = Decimal('0.00')
             reservation.save(update_fields=['delivery_fee'])
 
-        order = create_outbound_delivery_order(reservation)
+        order = create_outbound_delivery_order(reservation, company)
         order.batch = batch
         order.save(update_fields=['batch'])
         orders.append(order)
@@ -315,8 +330,6 @@ def merge_siblings(reservation):
     [reservation] وحده إن لم يكن له مفتاح أو فصله البائع. بلا قفل:
     send_to_delivery يقفلها كلها ثم ينظر فيها مرة ثانية.
     """
-    from django.db.models import Q
-
     from .models import Reservation
 
     if reservation.ship_separately:
@@ -358,6 +371,24 @@ def presume_receipt(reservation):
     return order if record_receipt(order) else None
 
 
+def close_open_outbound(reservation, reason):
+    """The order's money went back to the buyer: the trip still on its way to
+    them is over. Left open, the courier could still deliver it and the
+    inbox counted it late forever. Returns how many legs were closed."""
+    return DeliveryOrder.objects.filter(
+        reservation=reservation, direction='outbound', status__in=('assigned', 'picked_up'),
+    ).update(status='cancelled', failure_reason=reason)
+
+
+def close_arrived(reservation, reason):
+    """A ruling sent the goods back from a buyer who never confirmed them: the
+    order marked arrived waits for nobody's tap any more. Left as it was, its
+    unpaid cash counted as in the courier's hand forever."""
+    return DeliveryOrder.objects.filter(
+        reservation=reservation, direction='outbound', status='delivered',
+    ).update(status='confirmed', confirmed_at=timezone.now(), failure_reason=reason)
+
+
 def record_receipt(order):
     """Marks a locked 'delivered' order received. True if cash changed hands."""
     now = timezone.now()
@@ -369,13 +400,31 @@ def record_receipt(order):
         order.cash_collected_at = now
         fields += ['cash_collected', 'cash_collected_at']
     order.save(update_fields=fields)
+    if order.cash_collected and order.company_id:
+        # The company now owes it: start its clock if nothing older runs.
+        DeliveryCompany.objects.filter(pk=order.company_id, cash_since__isnull=True).update(cash_since=now)
+        # After the commit: an entry locks the company and then its orders, and
+        # here the order is already locked.
+        company_id = order.company_id
+        transaction.on_commit(lambda: _cover_collected(company_id), robust=True)
     return order.cash_collected
 
 
-def hand_over_batch_fee(reservation, order):
+def _cover_collected(company_id):
+    from .money import couriers
+    couriers.cover_collected(company_id)
+
+
+def hand_over_batch_fee(reservation, order, at_door=False):
     """`reservation` is being cancelled out of a combined trip whose one fee it
     carries. The trip still runs for the others, so one of them takes the fee
     over; otherwise the courier drives for nothing.
+
+    `at_door`: it was refused or could not be delivered, instead of cancelled.
+    The trip may have succeeded for the others, so one of them may be at the
+    buyer's already; and this leg keeps no fee, so nobody pays it again as a
+    failed trip (services.trip_terms). Cash the courier already took for one
+    of them cannot grow by a fee the buyer had paid in the app.
 
     Prepaid to prepaid, the fee the buyer already paid moves with it (and is
     left out of the refund). To a cash order it is collected at the door, and a
@@ -387,11 +436,16 @@ def hand_over_batch_fee(reservation, order):
 
     if order is None or not order.batch_id or reservation.delivery_fee <= 0:
         return
+    running = Q(status__in=['assigned', 'picked_up'])
+    if at_door:
+        running |= Q(status='delivered') | Q(status='confirmed', reservation__is_deposit_only=False)
     others = list(DeliveryOrder.objects.select_for_update().select_related('reservation').filter(
-        batch_id=order.batch_id, direction='outbound', status__in=['assigned', 'picked_up'],
-        reservation__status='completed').exclude(reservation=reservation))
-    cash = [o for o in others if o.reservation.is_deposit_only]
+        running, batch_id=order.batch_id, direction='outbound',
+        reservation__status='completed').exclude(reservation=reservation).order_by('pk'))
+    cash = [o for o in others if o.reservation.is_deposit_only
+            and (o.status != 'delivered' or reservation.is_deposit_only)]
     prepaid = [o for o in others if not o.reservation.is_deposit_only
+               and not o.reservation.payment_released_to_seller
                and live_plan_for(o.reservation) is None]
     financed = live_plan_for(reservation) is not None
     moved = not reservation.is_deposit_only and not financed and bool(prepaid)
@@ -412,32 +466,47 @@ def hand_over_batch_fee(reservation, order):
                              'cash_due_to_platform'])
     heir.reservation.delivery_fee = fee
     heir.reservation.save(update_fields=['delivery_fee'])
-    if moved:
+    if at_door:
+        order.delivery_fee = order.platform_commission_amount = Decimal('0.00')
+        if order.cash_to_collect > 0:
+            order.cash_to_collect -= fee
+            order.cash_due_to_platform = order.cash_to_collect
+        order.save(update_fields=['delivery_fee', 'platform_commission_amount',
+                                  'cash_to_collect', 'cash_due_to_platform'])
+    if moved or (at_door and reservation.is_deposit_only):
         reservation.delivery_fee = Decimal('0.00')
         reservation.save(update_fields=['delivery_fee'])
 
 
-def create_return_delivery_order(reservation, dispute=None):
+def create_return_delivery_order(reservation, dispute=None, collected=False):
     """
     Spawn the reverse leg (buyer -> seller) for a refused delivery or a
     dispute resolved in the buyer's favour. The refund itself only fires
     once the company confirms it took the item back — see
     execute_return_refund, called from the return leg's pick-up action.
+
+    `collected`: the courier never handed the goods over, so they are with it
+    already and the buyer has nothing to give back.
     """
     item = reservation.item
     # A return goes back to the warehouse the goods came out of — the
     # custodian's while a transfer is running, the owner's otherwise.
     dropoff, custodian, seller = resolve_pickup(item)
-    company = get_active_delivery_company()
+    company = dispatch.company_to_return(reservation)
 
     pickup = reservation.delivery_location  # the buyer's address is now the pickup point
 
+    bearer, bearer_percent = trip_terms.terms_for(company, 'return')
     order = DeliveryOrder.objects.create(
         reservation=reservation,
         direction='return',
         company=company,
+        trip_bearer=bearer,
+        trip_bearer_percent=bearer_percent,
+        platform_commission_percent=company.platform_commission_percent if company else Decimal('0.00'),
         dispute=dispute,
-        status='assigned',
+        status='picked_up' if collected else 'assigned',
+        picked_up_at=timezone.now() if collected else None,
         from_name=(pickup.contact_person if pickup else reservation.buyer.username),
         from_phone=(pickup.contact_phone if pickup else reservation.buyer.phone) or '',
         from_address=(pickup.get_full_address() if pickup else ''),
@@ -452,7 +521,10 @@ def create_return_delivery_order(reservation, dispute=None):
         item_summary=item.title,
         quantity=reservation.quantity,
     )
-    notify_return_pickup_assigned(order)
+    if collected:
+        notify_delivery_assigned(order)
+    else:
+        notify_return_pickup_assigned(order)
     return order
 
 
@@ -464,102 +536,43 @@ def execute_return_refund(delivery_order):
     Dispute (delivery_order.dispute_id):
 
     - Tied to a dispute (buyer stated a reason when refusing, or this is a
-      dispute resolved 'refund_buyer' — see DisputeViewSet.resolve): an
+      dispute that sent the goods back — see DisputeViewSet.resolve): an
       admin already decided the outcome, or will via that same resolve
-      flow. Full refund, no automatic penalty second-guesses that call.
+      flow. What the ruling says of the buyer's money goes back, less the
+      trips it put on them: services.trip_terms.refund_by_ruling.
 
-    - Not tied to a dispute (plain refusal at the door, no reason given):
-      no complaint is on record, so the buyer forfeits their commitment —
-      the deposit, plus the delivery fee too if they'd already paid it
-      upfront (full payment, not deposit-only) — since the seller and the
-      delivery company still did their part. Whatever's left above that is
-      refunded. The forfeited deposit portion pays out to the seller and
-      the forfeited fee portion to the delivery company, mirroring
-      release_reservation_payment's split.
+    - Not tied to a dispute (plain refusal at the door, no reason given), or
+      the complaint was turned down: the buyer forfeits their commitment, the
+      deposit. It is the seller's, the rest of the money goes back to the
+      buyer, and the delivery company bears its trip. Under other terms
+      (DeliveryCompany.refused_bearer) the trip may be paid first out of what
+      the buyer paid: trip_terms.kept_on_refusal.
 
+    Returns what went back to the buyer, or None if it decided nothing.
     Caller is responsible for wrapping this in transaction.atomic().
     """
     reservation = delivery_order.reservation
     dispute = delivery_order.dispute
 
-    if dispute is not None and not (dispute.status == 'resolved' and dispute.resolution_action == 'refund_buyer'):
+    if dispute is not None and not (dispute.status == 'resolved' and dispute.sends_goods_back):
         # Physical custody is confirmed, but there's no refund decision to
-        # act on yet: either the dispute is still open/investigating (an
-        # admin hasn't ruled), or they ruled against a refund
-        # (pay_seller/no_action/partial_refund already settled the money
-        # separately via resolve_dispute). Nothing more to do here — see
-        # resolve_dispute, which re-checks this same return order once
-        # 'refund_buyer' is actually decided.
+        # act on yet: the dispute is still open/investigating, or it was ruled
+        # some other way and resolve_dispute settled the money itself.
+        # Nothing more to do here — see resolve_dispute, which re-checks this
+        # same return order once the ruling is made.
         return
 
-    amount_charged = reservation.amount_charged
-    refund_amount = amount_charged
-    forfeited_deposit = Decimal('0.00')
-    forfeited_fee = Decimal('0.00')
+    if reservation.status == 'refunded':
+        # A dispute over an order nothing was charged for is settled on the
+        # spot (resolve_dispute); the goods arriving later change nothing, and
+        # would be counted back into stock a second time.
+        return
 
-    if delivery_order.dispute_id is None:
-        forfeited_deposit = min(reservation.deposit_amount, amount_charged)
-        remaining = amount_charged - forfeited_deposit
-        if not reservation.is_deposit_only:
-            forfeited_fee = min(reservation.delivery_fee, remaining)
-        refund_amount = amount_charged - forfeited_deposit - forfeited_fee
-
-    forfeited_amount = forfeited_deposit + forfeited_fee
-
-    if refund_amount > 0:
-        if reservation.payment_released_to_seller:
-            claw_back_release(reservation, refund_amount)
-        refund_to_buyer(
-            reservation, refund_amount,
-            reason='إرجاع المنتج — حجز #%d' % reservation.pk,
-        )
-
-    if forfeited_amount > 0:
-        Transaction.objects.create(
-            user=reservation.buyer,
-            transaction_type='penalty',
-            amount=forfeited_amount,
-            status='completed',
-            item=reservation.item,
-            reservation=reservation,
-            auction=reservation.auction,
-        )
-        if forfeited_deposit > 0:
-            credit_earnings(
-                user=reservation.item.owner,
-                amount=forfeited_deposit,
-                transaction_type='payout',
-                item=reservation.item,
-                reservation=reservation,
-            )
-        if forfeited_fee > 0 and delivery_order.company:
-            # The trip was made, so the fee is earned and the platform's cut
-            # applies exactly as on a successful delivery. This money comes
-            # out of the buyer's forfeited deposit, never from cash the
-            # company is holding, so both sides are credited here.
-            from .services.commission import delivery_commission_for, platform_account
-            _, forfeited_commission = delivery_commission_for(
-                delivery_order.company, forfeited_fee)
-            company_share = forfeited_fee - forfeited_commission
-            if delivery_order.company.account and company_share > 0:
-                credit_earnings(
-                    user=delivery_order.company.account,
-                    amount=company_share,
-                    transaction_type='delivery_fee',
-                    item=reservation.item,
-                    reservation=reservation,
-                )
-            if forfeited_commission > 0:
-                credit_earnings(
-                    user=platform_account(),
-                    amount=forfeited_commission,
-                    transaction_type='commission',
-                    item=reservation.item,
-                    reservation=reservation,
-                )
-        reservation.payment_released_to_seller = True
-        reservation.payment_released_at = timezone.now()
-        reservation.save(update_fields=['payment_released_to_seller', 'payment_released_at'])
+    reason = 'إرجاع المنتج — حجز #%d' % reservation.pk
+    if dispute is not None and not trip_terms.without_reason(reservation, dispute):
+        refund_amount, trips = trip_terms.refund_by_ruling(reservation, dispute, reason)
+    else:
+        refund_amount, trips = _settle_plain_refusal(reservation, reason), Decimal('0.00')
 
     # Goods left when the order was completed, whatever was paid for them: on a
     # zero-deposit order nothing was, and its pieces never came back.
@@ -588,4 +601,56 @@ def execute_return_refund(delivery_order):
     from .wallet_utils import release_promotions
     release_promotions(reservation)
 
-    notify_return_refund_released(reservation, refund_amount)
+    notify_return_refund_released(reservation, refund_amount, trips)
+    return refund_amount
+
+
+def refusal_split(reservation):
+    """(to the buyer, to the seller, to the company) of what the buyer paid in
+    the app, when they refused the order without a reason."""
+    charged = reservation.amount_charged
+    deposit = min(reservation.deposit_amount, charged)
+    fee = min(trip_terms.kept_on_refusal(trip_terms.outbound_leg(reservation)), charged)
+    if reservation.is_deposit_only:
+        return charged - deposit, deposit - fee, fee
+    fee = min(fee, charged - deposit)
+    return charged - deposit - fee, deposit, fee
+
+
+def _settle_plain_refusal(reservation, reason):
+    """execute_return_refund's money for a refusal with no complaint, or one
+    turned down. Returns what went back to the buyer."""
+    outbound = trip_terms.outbound_leg(reservation)
+    refund_amount, to_seller, fee = refusal_split(reservation)
+    forfeited = to_seller + fee
+
+    if refund_amount > 0:
+        if reservation.payment_released_to_seller:
+            claw_back_release(reservation, refund_amount)
+        refund_to_buyer(reservation, refund_amount, reason=reason)
+
+    if forfeited > 0:
+        Transaction.objects.create(
+            user=reservation.buyer,
+            transaction_type='penalty',
+            amount=forfeited,
+            status='completed',
+            item=reservation.item,
+            reservation=reservation,
+            auction=reservation.auction,
+        )
+        credit_earnings(
+            user=reservation.item.owner,
+            amount=to_seller,
+            transaction_type='payout',
+            item=reservation.item,
+            reservation=reservation,
+        )
+        reservation.payment_released_to_seller = True
+        reservation.payment_released_at = timezone.now()
+        reservation.save(update_fields=['payment_released_to_seller', 'payment_released_at'])
+        transaction.on_commit(lambda: notify_refusal_settled(
+            reservation, to_seller, fee if reservation.is_deposit_only else Decimal('0.00')), robust=True)
+
+    trip_terms.settle(outbound, kept=fee)
+    return refund_amount

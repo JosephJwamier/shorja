@@ -231,8 +231,14 @@ def test_courier_reports_a_failed_delivery_and_an_admin_settles_it(w, kind):
     r.refresh_from_db()
     back = DeliveryOrder.objects.get(direction='return')
     assert (o.status, r.status, back.status) == ('failed', 'disputed', 'picked_up')
-    resolve_dispute(Dispute.objects.get(), resolution_action='refund_buyer')
-    assert total() == before and bal(w.buyer) == D(5000000)
+    resolve_dispute(Dispute.objects.get(), resolution_action='refund_buyer',
+                    outbound_payer='seller', return_payer='seller')
+    assert bal(w.buyer) == D(5000000)
+    # The seller's wallet is empty: the courier says whether they paid on the spot.
+    assert api(c.account).post(f'/api/delivery-orders/{back.id}/mark-arrived/').status_code == 400
+    assert api(c.account).post(f'/api/delivery-orders/{back.id}/mark-arrived/', {'seller_paid': False},
+                               format='json').status_code == 200
+    assert total() == before
     w.item.refresh_from_db()
     assert w.item.quantity == 10
     assert fail(c, o).status_code == 400

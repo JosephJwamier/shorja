@@ -74,6 +74,8 @@ def report(first):
             ('عمولات المبيعات', None, earned['commission']),
             ('رسوم التقسيط', None, earned['installment_fee']),
             ('كوبونات دفعتها المنصة', None, -earned['coupons']),
+            ('نقد شركات توصيل شطبته المنصة', None, -earned['courier_loss']),
+            ('فرق عمولة السحب (ما خُصم من الناس ناقص ما أخذته كي كارد)', None, -earned['transfer_loss']),
             ('صافي دخل المنصة', None, earned['net']),
         ]),
         ('المال الداخل', [
@@ -87,6 +89,7 @@ def report(first):
         ]),
         ('المال الخارج', [
             ('سحوبات حُوِّلت', by_key['withdrawals']['count'], by_key['withdrawals']['amount']),
+            ('عمولة كي كارد على السحوبات', by_key['withdrawal_fees']['count'], by_key['withdrawal_fees']['amount']),
             ('دفعات بطاقة أعادتها البوابة', moved['bank_only']['reversed_count'],
              moved['bank_only']['reversed_amount']),
         ]),

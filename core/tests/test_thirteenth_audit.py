@@ -326,7 +326,7 @@ def test_both_sides_hear_how_a_dispute_ended(w):
                                title='t', description='d', status='open')
     Reservation.objects.filter(pk=r.pk).update(status='disputed')
     with patch('core.notifications.notify_push') as push, \
-            patch('django.db.transaction.on_commit', side_effect=lambda f: f()):
+            patch('django.db.transaction.on_commit', side_effect=lambda f, **_: f()):
         resolve_dispute(d, resolution_action='refund_buyer', resolution='السلعة معيبة')
     sent = pushed(push)
     assert (w.buyer.pk, 'dispute_resolved') in sent and (w.seller.pk, 'dispute_resolved') in sent
@@ -341,7 +341,7 @@ def test_the_seller_hears_the_money_arrived(w):
         complete_reservation(r, 'full')
     from core.tasks import send_payment_release_notification
     with patch('core.notifications.notify_push') as push, \
-            patch('django.db.transaction.on_commit', side_effect=lambda f: f()), \
+            patch('django.db.transaction.on_commit', side_effect=lambda f, **_: f()), \
             patch.object(send_payment_release_notification, 'delay',
                          side_effect=lambda *a, **k: send_payment_release_notification(*a, **k)):
         assert api(w.buyer).post(f'/api/reservations/{r.id}/approve_and_release_payment/').status_code == 200
@@ -352,7 +352,7 @@ def test_an_expired_reservation_tells_its_buyer(w):
     from core.tasks import process_expired_reservations
     r = res(w, expires_at=timezone.now() - timedelta(hours=1))
     with patch('core.notifications.notify_push') as push, \
-            patch('django.db.transaction.on_commit', side_effect=lambda f: f()):
+            patch('django.db.transaction.on_commit', side_effect=lambda f, **_: f()):
         process_expired_reservations()
     assert (w.buyer.pk, 'reservation_expired') in pushed(push)
     r.refresh_from_db()
@@ -438,7 +438,7 @@ def test_the_seller_hears_the_held_money_was_released(w):
     from core.tests.test_wholesale_money import act, approve, ask
     t = approve(w, ask(w, 2))
     with patch('core.notifications.notify_push') as push, \
-            patch('django.db.transaction.on_commit', side_effect=lambda f: f()):
+            patch('django.db.transaction.on_commit', side_effect=lambda f, **_: f()):
         act(w.buyer, t, 'confirm_received')
     assert any(c.args[0].pk == w.seller.pk and 'transfer_id' in c.kwargs['data']
                for c in push.call_args_list)
@@ -449,7 +449,7 @@ def test_the_reseller_hears_the_refund_came_back(w):
     t = approve(w, ask(w, 2))
     act(w.buyer, t, 'request_refund')
     with patch('core.notifications.notify_push') as push, \
-            patch('django.db.transaction.on_commit', side_effect=lambda f: f()):
+            patch('django.db.transaction.on_commit', side_effect=lambda f, **_: f()):
         act(w.seller, t, 'accept_refund')
     assert any(c.args[0].pk == w.buyer.pk for c in push.call_args_list)
 
@@ -750,7 +750,7 @@ def test_opening_a_dispute_tells_the_seller_and_the_reviewers(w):
     with transaction.atomic():
         complete_reservation(r, 'full')
     with patch('core.notifications.notify_push') as push, \
-            patch('django.db.transaction.on_commit', side_effect=lambda f: f()):
+            patch('django.db.transaction.on_commit', side_effect=lambda f, **_: f()):
         x = api(w.buyer).post('/api/disputes/create_dispute/', {
             'item_id': w.item.id, 'reservation_id': r.id, 'title': 't', 'description': 'd'}, format='json')
     assert x.status_code == 201, x.data
@@ -861,7 +861,7 @@ def test_a_representative_reservation_queues_its_notices_after_the_commit(w):
     queued = []
     with patch('core.tasks.send_representative_sale_notification.delay', side_effect=lambda *a: queued.append('sale')), \
             patch('core.tasks.send_reservation_created_notification.delay', side_effect=lambda *a: queued.append('owner')), \
-            patch('django.db.transaction.on_commit', side_effect=lambda f: queued.append('commit') or f()):
+            patch('django.db.transaction.on_commit', side_effect=lambda f, **_: queued.append('commit') or f()):
         x = api(w.buyer).post(f'/api/representatives/{a.id}/create_reservation_for_buyer/', {
             'item_id': w.item.id, 'quantity': 1}, format='json')
     assert x.status_code == 201, x.data

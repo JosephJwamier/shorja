@@ -1307,6 +1307,13 @@ class Reservation(models.Model):
     # computed from the active delivery company's intra/inter-governorate
     # rate (0 if no active company at that time). See ReservationViewSet.complete.
     delivery_fee = models.DecimalField(max_digits=14, decimal_places=2, default=Decimal('0.00'))
+    # The company whose tariff that fee is, chosen when it was first computed
+    # (services.dispatch.company_for) and kept until the order is sent: with
+    # several companies, choosing again at dispatch would send the order with
+    # one company at another's price.
+    delivery_company = models.ForeignKey(
+        'DeliveryCompany', on_delete=models.SET_NULL, null=True, blank=True, editable=False,
+        related_name='priced_reservations')
     # Snapshot of item.warranty_days taken when the buyer reserves
     # (see wallet_utils.complete_reservation) — a later edit to the item's
     # warranty by the seller must not retroactively change the terms of an
@@ -1593,7 +1600,7 @@ class Reservation(models.Model):
             return 'يُعاد للمخزون الطلب المُسلَّم يداً بيد بعد إلغائه أو استرداده فقط'
         if self.goods_returned_at:
             return 'أُعيدت القطعة إلى المخزون مسبقاً'
-        if self.disputes.filter(resolution_action='partial_refund').exists():
+        if self.disputes.filter(resolution_action='partial_refund', goods_back=False).exists():
             return 'بقيت القطعة مع المشتري باسترداد جزئي'
         if self.delivery_orders.filter(direction='return').exists():
             # execute_return_refund puts it back when the courier brings it.
@@ -1767,8 +1774,9 @@ class Dispute(models.Model):
 
     RESOLUTION_CHOICES = [
         ('refund_buyer', 'إرجاع المبلغ للمشتري'),
-        ('pay_seller', 'الدفع للبائع'),
+        ('refund_less_deposit', 'إرجاع المبلغ إلا العربون'),
         ('partial_refund', 'إرجاع جزئي'),
+        ('pay_seller', 'الدفع للبائع'),
         ('no_action', 'لا إجراء'),
     ]
 
@@ -1785,6 +1793,19 @@ class Dispute(models.Model):
     admin_notes = models.TextField(blank=True)
     resolution = models.TextField(blank=True)
     resolution_action = models.CharField(max_length=20, choices=RESOLUTION_CHOICES, blank=True)
+    # Whether the ruling sends the goods back to the seller. A part refunded
+    # may go either way; `refund_amount` is that part.
+    goods_back = models.BooleanField('البضاعة تعود إلى البائع', default=False)
+    refund_amount = models.DecimalField(
+        'المبلغ الذي قُرّر إرجاعه', max_digits=14, decimal_places=2, null=True, blank=True)
+    # The goods go back and the company is paid for both trips whatever
+    # happens (services/trip_terms.py): by whom, the ruling says. Blank when
+    # there was no such trip.
+    PAYER_CHOICES = [('buyer', 'الزبون'), ('seller', 'البائع')]
+    outbound_payer = models.CharField(
+        max_length=10, choices=PAYER_CHOICES, blank=True, verbose_name='من يدفع أجرة التوصيل إلى الزبون')
+    return_payer = models.CharField(
+        max_length=10, choices=PAYER_CHOICES, blank=True, verbose_name='من يدفع أجرة الإرجاع إلى البائع')
 
     created_at = models.DateTimeField(auto_now_add=True)
     resolved_at = models.DateTimeField(null=True, blank=True)
@@ -1795,6 +1816,11 @@ class Dispute(models.Model):
 
     def __str__(self):
         return f"Dispute #{self.id} - {self.title}"
+
+    @property
+    def sends_goods_back(self):
+        # Full refunds ruled before goods_back existed sent them back too.
+        return self.goods_back or self.resolution_action == 'refund_buyer'
 
 
 def _dispute_image_path(instance, filename):
@@ -1935,16 +1961,18 @@ class DeliveryCompany(models.Model):
     assigned orders and report back coarse status (picked up / arrived /
     failed) — not a per-driver access model.
     """
-    name = models.CharField(max_length=200)
+    name = models.CharField(max_length=200, verbose_name='اسم الشركة')
     account = models.OneToOneField(
         User, on_delete=models.SET_NULL, null=True, blank=True,
-        related_name='delivery_company',
-        help_text="The single login this company uses to view/update its assigned deliveries"
+        related_name='delivery_company', verbose_name='حساب البوابة',
+        help_text='الحساب الذي تدخل به الشركة بوابة التوصيل، وإلى محفظته تذهب أجورها'
     )
-    primary_contact_name = models.CharField(max_length=200, blank=True)
-    primary_contact_phone = models.CharField(max_length=20, blank=True)
-    is_active = models.BooleanField(default=True)
-    created_at = models.DateTimeField(auto_now_add=True)
+    primary_contact_name = models.CharField(max_length=200, blank=True, verbose_name='المسؤول فيها')
+    primary_contact_phone = models.CharField(max_length=20, blank=True, verbose_name='هاتف المسؤول')
+    is_active = models.BooleanField(
+        default=True, verbose_name='عاملة',
+        help_text='الشركة الموقوفة لا ترى طلباتها: انقل ما عندها قبل إيقافها، أو أوقف استلامها الجديد وحده')
+    created_at = models.DateTimeField(auto_now_add=True, verbose_name='أُضيفت')
 
     # Flat-rate pricing: the company charges one price for a delivery that
     # stays within the seller's governorate, and another for a delivery that
@@ -1952,11 +1980,11 @@ class DeliveryCompany(models.Model):
     # completion — see ReservationViewSet.complete.
     intra_governorate_fee = models.DecimalField(
         max_digits=14, decimal_places=2, default=Decimal('0.00'),
-        help_text='رسم التوصيل داخل نفس محافظة البائع'
+        verbose_name='أجرة داخل المحافظة', help_text='رسم التوصيل داخل نفس محافظة البائع'
     )
     inter_governorate_fee = models.DecimalField(
         max_digits=14, decimal_places=2, default=Decimal('0.00'),
-        help_text='رسم التوصيل إلى محافظة مختلفة عن محافظة البائع'
+        verbose_name='أجرة بين المحافظات', help_text='رسم التوصيل إلى محافظة مختلفة عن محافظة البائع'
     )
     # What الشورجة keeps out of this company's delivery fee. Negotiated per
     # company (each signs its own terms), so there is no platform-wide
@@ -1965,15 +1993,70 @@ class DeliveryCompany(models.Model):
     platform_commission_percent = models.DecimalField(
         max_digits=5, decimal_places=2, default=Decimal('0.00'),
         validators=[MinValueValidator(0), MaxValueValidator(100)],
-        help_text='نسبة عمولة المنصّة من رسم التوصيل لهذه الشركة (%)',
+        verbose_name='عمولة المنصة %', help_text='نسبة عمولة المنصّة من رسم التوصيل لهذه الشركة (%)',
     )
     # Cap on combined Item.package_units a single delivery trip can carry —
     # see delivery_utils.pack_into_delivery_groups. A seller's reservations
     # that exceed this ship as more than one trip instead of being blocked.
     max_combined_units = models.PositiveIntegerField(
-        default=6,
+        default=6, verbose_name='سعة الرحلة الواحدة',
         help_text='أقصى مجموع "وحدات حجم" يمكن دمجها برحلة توصيل واحدة برسم واحد'
     )
+    # The company's account with the platform (core/money/couriers.py): above
+    # this much unsettled cash, or cash older than this many days, the staff
+    # inbox calls on it. Neither stops its orders.
+    cash_limit = models.DecimalField(
+        max_digits=14, decimal_places=2, default=Decimal('3000000.00'),
+        validators=[MinValueValidator(0)], verbose_name='حدّ النقد قبل التنبيه')
+    settle_every_days = models.PositiveSmallIntegerField(
+        default=3, validators=[MinValueValidator(1), MaxValueValidator(60)],
+        verbose_name='تُسوّى كل (يوم)')
+    # How much of the platform's orders it gets (services/dispatch.py, the
+    # «توزيع التوصيل» page). Not `is_active`: a company that stops taking new
+    # orders still finishes, and is seen working, those it has.
+    accepts_new = models.BooleanField(
+        default=True, verbose_name='تستلم طلبات جديدة',
+        help_text='أطفئها لتنهي الشركة ما عندها دون أن يُسند إليها جديد')
+    priority = models.PositiveSmallIntegerField(
+        default=1, validators=[MinValueValidator(1)], verbose_name='الترتيب',
+        help_text='الأصغر أولاً')
+    share = models.PositiveSmallIntegerField(
+        default=1, validators=[MinValueValidator(1), MaxValueValidator(100)], verbose_name='الحصة',
+        help_text='شركة حصتها 2 تأخذ ضعف ما تأخذه شركة حصتها 1')
+    daily_capacity = models.PositiveIntegerField(
+        null=True, blank=True, validators=[MinValueValidator(1)], verbose_name='أقصى رحلات في اليوم',
+        help_text='فارغ = بلا حدّ')
+    governorates = models.JSONField(
+        default=list, blank=True, verbose_name='المحافظات التي تخدمها',
+        help_text='بلا تحديد = كل العراق. تُسند إليها الرحلة إن كانت محافظتا الاستلام والتسليم من هذه')
+
+    # Who pays for a trip the buyer refused with no complaint, or that could
+    # not be delivered (services/trip_terms.py): the company itself by default.
+    # Frozen on each DeliveryOrder, as the commission is. Goods sent back by a
+    # ruling are another matter: both trips are always paid, by whom the
+    # ruling says (Dispute.outbound_payer).
+    # The platform is not a choice: it pays for nobody.
+    BEARER_COMPANY, BEARER_BUYER, BEARER_SELLER = 'company', 'buyer', 'seller'
+    BEARER_CHOICES = [
+        (BEARER_COMPANY, 'الشركة، فلا أجرة لها'),
+        (BEARER_BUYER, 'الزبون مما دفعه في التطبيق، وإن لم يدفع شيئاً فالشركة'),
+        (BEARER_SELLER, 'البائع، يدفعها نقداً للسائق حين يعيد إليه البضاعة'),
+    ]
+    refused_bearer = models.CharField(
+        max_length=10, choices=BEARER_CHOICES, default=BEARER_COMPANY,
+        verbose_name='من يتحمّل المرفوض بلا سبب')
+    refused_percent = models.DecimalField(
+        max_digits=5, decimal_places=2, default=Decimal('100.00'),
+        validators=[MinValueValidator(0), MaxValueValidator(100)],
+        verbose_name='أجرة المرفوض (% من أجرة التوصيل)')
+    return_percent = models.DecimalField(
+        max_digits=5, decimal_places=2, default=Decimal('100.00'),
+        validators=[MinValueValidator(0), MaxValueValidator(100)],
+        verbose_name='أجرة الإرجاع (% من أجرة التوصيل)',
+        help_text='حين يُحسم نزاع بإعادة البضاعة إلى البائع. من يدفعها يُختار في كل نزاع')
+    # Since when it has held cash no entry covers: one row per company in the
+    # inbox instead of one per order. Kept by couriers.refresh_cash_since.
+    cash_since = models.DateTimeField(null=True, blank=True, editable=False, db_index=True)
 
     class Meta:
         verbose_name = 'شركة توصيل'
@@ -1983,44 +2066,116 @@ class DeliveryCompany(models.Model):
         return self.name
 
     def outstanding_cash_liability(self):
-        """Cash the company has confirmed collecting from buyers (COD) and
-        still owes the platform — see CashSettlement.
+        """What the company owes the platform right now: the cash it
+        collected (net of its own fee) less what it handed over, had netted
+        or had written off. The formula is in core/money/couriers.py."""
+        from core.money import couriers
+        return couriers.debt(self)
 
-        Sums cash_due_to_platform, not cash_to_collect: the company keeps
-        its own delivery earnings out of the collected cash and hands over
-        the remainder, so the gross figure would overstate the debt by the
-        company's share forever."""
-        total = self.delivery_orders.filter(
-            cash_collected=True, cash_settlement__isnull=True
-        ).aggregate(total=models.Sum('cash_due_to_platform'))['total']
-        return total or Decimal('0.00')
+
+class DispatchSettings(models.Model):
+    """How new orders are spread over the delivery companies: one row, edited
+    on the «توزيع التوصيل» page (services/dispatch.py)."""
+    METHOD_PRIORITY, METHOD_SHARE, METHOD_LOAD = 'priority', 'share', 'load'
+    METHOD_CHOICES = [
+        (METHOD_PRIORITY, 'بالترتيب: الأولى ما دامت تستطيع، ثم التي بعدها'),
+        (METHOD_SHARE, 'بالحصص: لكل شركة نصيبها من الطلبات'),
+        (METHOD_LOAD, 'الأقل انشغالاً: من عندها أقل طلبات مفتوحة'),
+    ]
+    method = models.CharField(max_length=10, choices=METHOD_CHOICES, default=METHOD_PRIORITY,
+                              verbose_name='طريقة التوزيع')
+    # Shares are counted from here: a company added today starts level with the
+    # others instead of taking every order until it catches up with their week.
+    balance_from = models.DateTimeField(default=timezone.now, editable=False)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        verbose_name = 'إعدادات توزيع التوصيل'
+        verbose_name_plural = 'إعدادات توزيع التوصيل'
+
+    def __str__(self):
+        return self.get_method_display()
+
+    @classmethod
+    def current(cls):
+        return cls.objects.get_or_create(pk=1)[0]
 
 
 class CashSettlement(models.Model):
     """
-    A record of the delivery company physically handing the platform the
-    cash it collected from buyers on the platform's behalf (COD
-    remainders — see DeliveryOrder.cash_collected/cash_to_collect). Created
-    only through DeliveryOrderAdmin's settle_cash_action, which batches
-    every DeliveryOrder being cleared into one settlement at once — so
-    there's an audit trail of exactly which deliveries were included in
-    which payment, by whom, and when.
+    One movement on a delivery company's account with the platform
+    (core/money/couriers.py): cash it handed over, netting against its own
+    fees, a write-off the platform bears, or a correction upward.
+
+    The sign comes from the kind, so amount is always positive. Rows from
+    before the account existed are cash handed over, applied: exactly what
+    they were. Written only through couriers.record/decide, which move the
+    wallets and tell the company; the admin shows them read-only.
     """
-    company = models.ForeignKey(DeliveryCompany, on_delete=models.CASCADE, related_name='cash_settlements')
+    KIND_CASH, KIND_NETTING, KIND_WRITE_OFF, KIND_ADJUST_UP = 'cash', 'netting', 'write_off', 'adjust_up'
+    # Written by the system when a trip's fee falls on a seller
+    # (services/trip_terms.py, core/money/dues.py), never by staff.
+    KIND_FEE_BACK, KIND_SELLER_CUT = 'fee_back', 'seller_cut'
+    UP_KINDS = (KIND_ADJUST_UP, KIND_FEE_BACK, KIND_SELLER_CUT)
+    AUTO_KINDS = (KIND_FEE_BACK, KIND_SELLER_CUT)
+    KIND_CHOICES = [
+        (KIND_CASH, 'نقد سلّمته الشركة'),
+        (KIND_NETTING, 'مقاصّة من أجورها'),
+        (KIND_WRITE_OFF, 'شطب تتحمّله المنصة'),
+        (KIND_ADJUST_UP, 'تصحيح يزيد ما عليها'),
+        (KIND_FEE_BACK, 'أجرة عادت للزبون، تُحصَّل من البائع'),
+        (KIND_SELLER_CUT, 'حصة المنصة مما دفعه البائع نقداً'),
+    ]
+    METHOD_CHOICES = [('cash', 'نقداً'), ('bank', 'حوالة بنكية')]
+    STATUS_PENDING, STATUS_APPLIED, STATUS_REJECTED = 'pending', 'applied', 'rejected'
+    STATUS_CHOICES = [
+        (STATUS_PENDING, 'بانتظار موافقة'), (STATUS_APPLIED, 'مُطبَّقة'), (STATUS_REJECTED, 'مرفوضة')]
+    ACK_CONFIRMED, ACK_DISPUTED, ACK_RESOLVED = 'confirmed', 'disputed', 'resolved'
+    ACK_CHOICES = [('', 'لم تُجب'), (ACK_CONFIRMED, 'أكّدته الشركة'), (ACK_DISPUTED, 'اعترضت عليه الشركة'),
+                   (ACK_RESOLVED, 'عولج اعتراضها')]
+
+    # PROTECT: deleting a company took its whole cash history with it.
+    company = models.ForeignKey(DeliveryCompany, on_delete=models.PROTECT, related_name='cash_settlements')
+    kind = models.CharField(max_length=12, choices=KIND_CHOICES, default=KIND_CASH, db_index=True)
     amount = models.DecimalField(max_digits=14, decimal_places=2)
+    method = models.CharField(max_length=6, choices=METHOD_CHOICES, blank=True)
+    reference = models.CharField(max_length=100, blank=True)
+    status = models.CharField(max_length=10, choices=STATUS_CHOICES, default=STATUS_APPLIED, db_index=True)
     settled_by = models.ForeignKey(
         User, on_delete=models.SET_NULL, null=True, related_name='cash_settlements_recorded'
     )
     notes = models.TextField(blank=True)
     created_at = models.DateTimeField(auto_now_add=True)
+    decided_by = models.ForeignKey(
+        User, on_delete=models.SET_NULL, null=True, blank=True, related_name='cash_settlements_decided')
+    decided_at = models.DateTimeField(null=True, blank=True)
+    decision_note = models.TextField(blank=True)
+    # When the money moved; the books date a cash receipt by it.
+    applied_at = models.DateTimeField(null=True, blank=True)
+    # The company's own answer, from its portal.
+    company_ack = models.CharField(max_length=10, choices=ACK_CHOICES, blank=True, default='')
+    company_ack_at = models.DateTimeField(null=True, blank=True)
+    company_note = models.TextField(blank=True)
 
     class Meta:
         ordering = ['-created_at']
-        verbose_name = 'تسوية نقدية'
-        verbose_name_plural = 'التسويات النقدية'
+        verbose_name = 'حركة حساب شركة توصيل'
+        verbose_name_plural = 'حركات حسابات شركات التوصيل'
 
     def __str__(self):
-        return f'{self.company.name} — {self.amount} — {self.created_at:%Y-%m-%d}'
+        return f'{self.company.name} — {self.get_kind_display()} — {self.amount}'
+
+    def save(self, *args, **kwargs):
+        # An applied entry always has its day: the statement and the books
+        # date it by applied_at.
+        if self.status == self.STATUS_APPLIED and self.applied_at is None:
+            self.applied_at = timezone.now()
+        super().save(*args, **kwargs)
+
+    @property
+    def signed_amount(self):
+        """What it took off the company's debt: negative when it added to it."""
+        return -self.amount if self.kind in self.UP_KINDS else self.amount
 
 
 class DeliveryBatch(models.Model):
@@ -2064,16 +2219,16 @@ class DeliveryRate(models.Model):
     company = models.ForeignKey(DeliveryCompany, on_delete=models.CASCADE, related_name='rates')
     from_governorate = models.CharField(
         max_length=100, choices=IRAQ_GOVERNORATE_CHOICES, blank=True,
-        help_text='فارغ = أي محافظة')
+        verbose_name='من', help_text='فارغ = أي محافظة')
     to_governorate = models.CharField(
         max_length=100, choices=IRAQ_GOVERNORATE_CHOICES, blank=True,
-        help_text='فارغ = أي محافظة')
+        verbose_name='إلى', help_text='فارغ = أي محافظة')
     package_size = models.CharField(
         max_length=10, choices=PACKAGE_SIZE_CHOICES, blank=True,
-        help_text='فارغ = أي حجم')
-    fee = models.DecimalField(max_digits=14, decimal_places=2,
+        verbose_name='حجم الطرد', help_text='فارغ = أي حجم')
+    fee = models.DecimalField(max_digits=14, decimal_places=2, verbose_name='الأجرة',
                               validators=[MinValueValidator(0)])
-    is_active = models.BooleanField(default=True)
+    is_active = models.BooleanField(default=True, verbose_name='سارية')
     updated_at = models.DateTimeField(auto_now=True)
 
     class Meta:
@@ -2170,16 +2325,14 @@ class DeliveryOrder(models.Model):
     # Only meaningful on outbound legs with is_deposit_only reservations —
     # the amount the company must collect in cash from the buyer.
     cash_to_collect = models.DecimalField(max_digits=14, decimal_places=2, default=Decimal('0.00'))
-    # Set when the company confirms it physically collected cash_to_collect
-    # from the buyer (bundled into mark_arrived — see DeliveryOrderViewSet).
-    # This is what makes the remainder part of Reservation.amount_charged,
-    # i.e. releasable to the seller — it is also the company's debt to the
-    # platform until settled (reconciliation is a separate, later concern).
+    # Set when the buyer confirms receipt, or the warranty ends without a word
+    # (delivery_utils.record_receipt): not at the door. This is what makes the
+    # remainder part of Reservation.amount_charged, i.e. releasable to the
+    # seller, and the company's debt to the platform (core/money/couriers.py).
     cash_collected = models.BooleanField(default=False)
     cash_collected_at = models.DateTimeField(null=True, blank=True)
-    # Set once this order's collected cash has been included in a
-    # settlement batch with the company — see CashSettlement and
-    # DeliveryOrderAdmin.settle_cash_action.
+    # Which account entry covered this order's cash, oldest orders first. For
+    # reading only: what the company owes is couriers.debt, not this link.
     cash_settlement = models.ForeignKey(
         CashSettlement, on_delete=models.SET_NULL, null=True, blank=True, related_name='delivery_orders'
     )
@@ -2202,9 +2355,27 @@ class DeliveryOrder(models.Model):
     # company's share and must not book it as owed. cash_to_collect stays
     # the GROSS figure the buyer pays; this is the net the books chase.
     # See DeliveryCompany.outstanding_cash_liability and
-    # DeliveryOrderAdmin.settle_cash_action, which both use this field.
+    # core/money/couriers.py, which both use this field.
     cash_due_to_platform = models.DecimalField(
         max_digits=14, decimal_places=2, default=Decimal('0.00'))
+
+    # Who pays the company if this trip brings no sale (services/
+    # trip_terms.py): refused on the way out, frozen from the company's terms
+    # when the leg was created; or, when a dispute sends the goods back,
+    # whoever the ruling put this trip on. trip_held is a trip back's fee,
+    # taken when the buyer was refunded and waiting for the goods to reach the
+    # seller. trip_paid is what the company got so far; null until the trip is
+    # settled, so it is settled once. A seller's part is a TripDue.
+    trip_bearer = models.CharField(
+        max_length=10, choices=DeliveryCompany.BEARER_CHOICES, default=DeliveryCompany.BEARER_COMPANY,
+        verbose_name='من يتحمّل أجرتها إن لم تتمّ')
+    trip_bearer_percent = models.DecimalField(max_digits=5, decimal_places=2, default=Decimal('100.00'))
+    trip_held = models.DecimalField(
+        max_digits=14, decimal_places=2, null=True, blank=True, editable=False,
+        verbose_name='أجرة إرجاع محجوزة حتى تصل البضاعة')
+    trip_paid = models.DecimalField(
+        max_digits=14, decimal_places=2, null=True, blank=True, editable=False,
+        verbose_name='ما أخذته الشركة عن رحلة لم تتمّ')
 
     failure_reason = models.TextField(blank=True)
 
@@ -2221,6 +2392,29 @@ class DeliveryOrder(models.Model):
 
     def __str__(self):
         return f"DeliveryOrder #{self.id} ({self.direction}) - {self.item_summary}"
+
+
+class DeliveryTransfer(models.Model):
+    """One order moved from a delivery company to another (services/
+    dispatch.transfer): who moved it, when and why. Never edited."""
+    order = models.ForeignKey(DeliveryOrder, on_delete=models.CASCADE, related_name='transfers')
+    from_company = models.ForeignKey(
+        DeliveryCompany, on_delete=models.PROTECT, null=True, related_name='transfers_out')
+    to_company = models.ForeignKey(DeliveryCompany, on_delete=models.PROTECT, related_name='transfers_in')
+    reason = models.CharField(max_length=300)
+    # The old company already had the goods, and staff said they changed hands.
+    with_goods = models.BooleanField(default=False)
+    moved_by = models.ForeignKey(
+        User, on_delete=models.SET_NULL, null=True, related_name='delivery_transfers')
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ['-created_at', '-pk']
+        verbose_name = 'نقل طلب توصيل'
+        verbose_name_plural = 'نقل طلبات التوصيل'
+
+    def __str__(self):
+        return f'طلب #{self.order_id}: {self.from_company or "—"} ← {self.to_company}'
 
 
 class Representative(models.Model):
@@ -2301,6 +2495,16 @@ class Transaction(models.Model):
         # الوحيدة لتغيير رصيد باليد. نوعان لأن اسم النوع وحده يقول الاتجاه.
         ('correction_in', 'تصحيح من الإدارة (إضافة)'),
         ('correction_out', 'تصحيح من الإدارة (خصم)'),
+        # حساب شركة التوصيل (core/money/couriers.py).
+        ('courier_netting', 'مقاصّة مع نقد التوصيل'),
+        ('courier_write_off', 'شطب نقد توصيل'),
+        ('courier_adjust', 'تصحيح نقد توصيل'),
+        ('courier_trip', 'أجرة رحلة توصيل'),
+        # عمولة كي كارد على السحب (core/money/withdraw_fees.py): ما خُصم من
+        # صاحبه، ثم فرق ما أخذته كي كارد فعلاً على حساب المنصة أو له.
+        ('withdrawal_fee', 'عمولة سحب'),
+        ('transfer_loss', 'عمولة سحب زادت عمّا خُصم من الناس'),
+        ('transfer_gain', 'عمولة سحب نقصت عمّا خُصم من الناس'),
     ]
 
     STATUS_CHOICES = [
@@ -3286,6 +3490,10 @@ class WithdrawalRequest(models.Model):
         settings.AUTH_USER_MODEL, on_delete=models.CASCADE, related_name='withdrawals'
     )
     amount = models.DecimalField(max_digits=14, decimal_places=2)
+    # Out of `amount`, fixed when it was asked for (core/money/withdraw_fees.py).
+    fee = models.DecimalField('عمولة كي كارد', max_digits=12, decimal_places=2, default=Decimal('0.00'))
+    # What Qi Card took, when it was paid alone; in a list, see its bank_fee.
+    bank_fee = models.DecimalField('ما أخذته كي كارد', max_digits=12, decimal_places=2, null=True, blank=True)
     status = models.CharField(max_length=20, choices=STATUS_CHOICES, default='pending')
     card_last4 = models.CharField(max_length=4, blank=True)  # destination card
     # Where to send the money. Kept only while the request is open — the admin
@@ -3321,6 +3529,11 @@ class WithdrawalRequest(models.Model):
 
     def __str__(self):
         return f"Withdrawal {self.amount} by {self.user.username} [{self.status}]"
+
+    @property
+    def net(self):
+        """What is sent, and reaches its owner."""
+        return self.amount - self.fee
 
 
 # =============================================================================
@@ -3934,4 +4147,4 @@ from .monitoring.models import DailyCounter, UserDailyActivity  # noqa: E402,F40
 from .inbox.models import InboxClaim  # noqa: E402,F401
 from .people.models import StaffNote  # noqa: E402,F401
 # And the money pages' snapshots, corrections and transfer lists (core/money/models.py).
-from .money.models import MoneySnapshot, TransferBatch, WalletCorrection  # noqa: E402,F401
+from .money.models import MoneySnapshot, TransferBatch, TripDue, WalletCorrection, WithdrawalFee  # noqa: E402,F401

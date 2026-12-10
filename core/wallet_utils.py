@@ -44,6 +44,10 @@ def credit_earnings(user, amount, transaction_type, **transaction_kwargs):
     )
     wallet = get_or_create_wallet(user)
     wallet.credit(amount)
+    if transaction_type in ('payout', 'commission'):
+        # Money from a sale first pays the delivery fees they owe.
+        from .money import dues
+        dues.collect_later(user)
     return txn
 
 
@@ -187,6 +191,9 @@ def delivery_fee_in_pot(reservation):
     outbound = reservation.delivery_orders.filter(direction='outbound').first()
     if outbound and outbound.cash_collected and outbound.cash_to_collect > 0:
         return outbound.platform_commission_amount
+    if reservation.is_deposit_only:
+        # COD the courier never took cash for: nobody paid the fee.
+        return Decimal('0.00')
     return reservation.delivery_fee
 
 
@@ -290,7 +297,8 @@ def claw_back_release(reservation, amount):
     Charging all of it to the seller made them repay the platform's and the
     representative's cut as well, money that never reached them. Each gives
     back the same share of what they got; the seller gives the rest (which
-    includes the delivery fee: the courier did the trip).
+    includes the delivery fee: the courier did the trip). A ruling that says
+    who pays that fee leaves it out of `amount` (trip_terms.refund_by_ruling).
 
     A representative who already spent it gives what they have and the seller
     who hired them covers the remainder, so a buyer's refund is never blocked
@@ -500,17 +508,23 @@ def release_reservation_payment(reservation, amount=None):
     #
     # Either way the platform's cut is credited from here: on COD it
     # physically arrived inside the cash settlement.
-    if reservation.delivery_fee > 0:
-        outbound = reservation.delivery_orders.filter(direction='outbound').first()
+    outbound = reservation.delivery_orders.filter(direction='outbound').first()
+    fee_already_taken_in_cash = bool(outbound and outbound.cash_collected
+                                     and outbound.cash_to_collect > 0)
+    # COD whose cash was never taken: the fee was never charged to anyone, so
+    # there is none to pay out.
+    fee_was_paid = fee_already_taken_in_cash or not reservation.is_deposit_only
+    if reservation.delivery_fee > 0 and fee_was_paid:
         company_account = outbound.company.account if outbound and outbound.company else None
         delivery_commission = outbound.platform_commission_amount if outbound else Decimal('0.00')
         company_share = reservation.delivery_fee - delivery_commission
-        fee_already_taken_in_cash = bool(outbound and outbound.cash_collected
-                                         and outbound.cash_to_collect > 0)
 
-        if company_account and company_share > 0 and not fee_already_taken_in_cash:
+        if company_share > 0 and not fee_already_taken_in_cash:
+            # No trip, or a company with no account: the platform keeps it
+            # until someone corrects it, rather than nobody having it.
+            from .services.commission import platform_account
             credit_earnings(
-                user=company_account,
+                user=company_account or platform_account(),
                 amount=company_share,
                 transaction_type='delivery_fee',
                 item=reservation.item,
@@ -644,6 +658,8 @@ def release_reservation_payment(reservation, amount=None):
             pending_commission.save(update_fields=['status', 'amount'])
             rep_wallet = get_or_create_wallet(reservation.representative)
             rep_wallet.credit(rep_cut)
+            from .money import dues
+            dues.collect_later(reservation.representative)
         else:
             credit_earnings(
                 user=reservation.representative,

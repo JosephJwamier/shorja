@@ -86,7 +86,7 @@
       <div class="text-2xl font-semibold">{{ dashboard.platform_income.net }}</div>
       <div class="text-xs mt-1 text-font-subtle-light dark:text-font-subtle-dark">
         عمولات {{ dashboard.platform_income.commission }} + تقسيط {{ dashboard.platform_income.installment_fee }}
-        − كوبونات {{ dashboard.platform_income.coupon_subsidy }} · الرصيد الآن {{ dashboard.platform_income.balance }}
+        − كوبونات {{ dashboard.platform_income.coupon_subsidy }}{% if dashboard.platform_income.courier_loss %} − توصيل {{ dashboard.platform_income.courier_loss }}{% endif %}{% if dashboard.platform_income.transfer_loss %} − فرق عمولة السحب {{ dashboard.platform_income.transfer_loss }}{% endif %} · الرصيد الآن {{ dashboard.platform_income.balance }}
       </div>
     </div>
 

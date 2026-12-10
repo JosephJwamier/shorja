@@ -1,6 +1,6 @@
-// منطق الواجهة: تسجيل الدخول، عرض طلبات التوصيل المُسندة، وتنفيذ إجراءَي
-// "تأكيد الاستلام" و"تأكيد الوصول للزبون". لا إدارة سائقين هنا عمداً — هذه
-// الشركة تتولى تنظيم فريقها داخلياً؛ الصفحة تعرض فقط ما تحتاجه لإكمال كل طلب.
+// منطق الواجهة: تسجيل الدخول، عرض طلبات التوصيل المُسندة وتحديث حالتها،
+// وتبويب «الحساب» (js/account.js) لما بين الشركة والمنصة من مال. لا إدارة
+// سائقين هنا عمداً — هذه الشركة تتولى تنظيم فريقها داخلياً.
 
 const STATUS_LABELS = {
   assigned: 'بانتظار الاستلام',
@@ -23,7 +23,13 @@ const TABS = [
   { key: 'active', label: 'نشطة', statuses: ['assigned', 'picked_up', 'delivered'] },
   { key: 'assigned', label: 'بانتظار الاستلام', statuses: ['assigned'] },
   { key: 'done', label: 'مكتملة', statuses: ['confirmed', 'refused', 'failed', 'cancelled'], days: 30 },
+  // ليس قائمة طلبات: يُعرض في #account-panel بدلها (js/account.js).
+  { key: 'account', label: 'الحساب', account: true },
 ];
+
+// إرجاع وصل للبائع حالته النهائية «delivered» نفسها — انتهى، ولا أحد
+// يُنتظر ليؤكّده. لولا هذا لبقي في «نشطة» إلى الأبد بعبارة «بانتظار الزبون».
+const isFinishedReturn = (o) => o.direction === 'return' && o.status === 'delivered';
 
 // ترتيب المحافظات الثابت — يطابق core/iraq_governorates.py على الباكند، حتى
 // تظهر خيارات الفلتر بترتيب معروف بدل ترتيب الظهور العشوائي في البيانات.
@@ -75,6 +81,16 @@ function fmtMoney(n) {
   return num.toLocaleString('ar-IQ') + ' د.ع';
 }
 
+// ٦ → «٦ أيام»، ٢ → «يومين»، ١٥ → «١٥ يوماً»
+function fmtCount(n, one, two, few, many) {
+  const count = Number(n) || 0;
+  if (count === 1) return one;
+  if (count === 2) return two;
+  return `${count.toLocaleString('ar-IQ')} ${count >= 3 && count <= 10 ? few : many}`;
+}
+const fmtDays = (n) => fmtCount(n, 'يوم', 'يومين', 'أيام', 'يوماً');
+const fmtOrders = (n) => fmtCount(n, 'طلب واحد', 'طلبان', 'طلبات', 'طلباً');
+
 function showView(view) {
   els.loginView.classList.toggle('hidden', view !== 'login');
   els.dashboardView.classList.toggle('hidden', view !== 'dashboard');
@@ -89,10 +105,29 @@ function renderTabs() {
     btn.addEventListener('click', () => {
       state.tab = tab.key;
       renderTabs();
-      loadOrders();
+      openTab();
     });
     els.tabs.appendChild(btn);
   }
+}
+
+/** يعرض قائمة الطلبات أو الحساب حسب التبويب. */
+function openTab() {
+  const account = currentTab().account === true;
+  Account.panel().classList.toggle('hidden', !account);
+  els.ordersList.classList.toggle('hidden', account);
+  els.governorateFilter.classList.toggle('hidden', account);
+  if (account) {
+    els.emptyState.classList.add('hidden');
+    els.errorBanner.classList.add('hidden');
+    Account.load();
+  } else {
+    loadOrders();
+  }
+}
+
+function currentTab() {
+  return TABS.find((t) => t.key === state.tab);
 }
 
 function failButton(id) {
@@ -100,12 +135,16 @@ function failButton(id) {
 }
 
 function orderCardHtml(order) {
-  const statusLabel = STATUS_LABELS[order.status] || order.status;
+  const statusLabel = isFinishedReturn(order) ? 'أُعيد للبائع' : STATUS_LABELS[order.status] || order.status;
   const directionLabel = DIRECTION_LABELS[order.direction] || order.direction;
   const isReturn = order.direction === 'return';
   const governorateLabel = order.from_governorate || UNSET_GOVERNORATE_LABEL;
 
-  const hasCash = order.cash_to_collect > 0;
+  // طلب رُفض أو أُلغي أو حُسم نزاعه بلا نقد: لا نقد فيه يُنتظر.
+  const hasCash = order.cash_to_collect > 0
+    && (order.cash_collected || ['assigned', 'picked_up', 'delivered'].includes(order.status));
+  // أجرة على البائع: يأخذها السائق منه نقداً حين يعيد إليه البضاعة.
+  const sellerOwes = isReturn ? Number(order.collect_from_seller) || 0 : 0;
 
   let actionHtml = '';
   if (order.status === 'assigned') {
@@ -113,9 +152,12 @@ function orderCardHtml(order) {
   } else if (order.status === 'picked_up' && !isReturn) {
     actionHtml = `<button class="btn btn--primary" data-action="mark-arrived" data-id="${order.id}">تأكيد الوصول للزبون</button>`
       + failButton(order.id);
+  } else if (order.status === 'picked_up' && sellerOwes > 0) {
+    actionHtml = `<button class="btn btn--primary" data-action="mark-arrived" data-paid="true" data-id="${order.id}">سلّمناها وأخذنا ${fmtMoney(sellerOwes)}</button>`
+      + `<button class="btn btn--ghost" data-action="mark-arrived" data-paid="false" data-id="${order.id}">سلّمناها ولم يدفع</button>`;
   } else if (order.status === 'picked_up' && isReturn) {
     actionHtml = `<button class="btn btn--primary" data-action="mark-arrived" data-id="${order.id}">تأكيد التسليم للبائع</button>`;
-  } else if (order.status === 'delivered') {
+  } else if (order.status === 'delivered' && !isReturn) {
     actionHtml = `<span class="hint">${hasCash ? 'بانتظار تأكيد الزبون داخل التطبيق واستلامه النقد' : 'بانتظار تأكيد الزبون داخل التطبيق'}</span>`;
   }
 
@@ -125,6 +167,15 @@ function orderCardHtml(order) {
     ? `<div class="row row--highlight"><span>${order.cash_collected ? 'كاش حُصِّل من الزبون ✓' : 'كاش سيُحصَّل من الزبون عند تأكيده الاستلام'}</span><b>${fmtMoney(order.cash_to_collect)}</b></div>`
       + `<div class="row"><span>رسم التوصيل (صافي لكم)</span><b>${fmtMoney(order.company_fee_share)}</b></div>`
       + `<div class="row"><span>يُسلَّم للمنصّة</span><b>${fmtMoney(order.cash_due_to_platform)}</b></div>`
+    : '';
+
+  // أجرة الإرجاع تُحجز لحظة ردّ مال الزبون، وتصل الشركة حين تصل البضاعة.
+  const returnFeeHtml = isReturn && Number(order.company_fee_share) > 0
+    ? `<div class="row"><span>${order.status === 'delivered' ? 'أجرتكم عن الإرجاع' : 'أجرتكم عن الإرجاع، تصلكم حين تسلّمون البضاعة للبائع'}</span><b>${fmtMoney(order.company_fee_share)}</b></div>`
+    : '';
+
+  const sellerOwesHtml = sellerOwes > 0
+    ? `<div class="row row--highlight"><span>${order.status === 'delivered' ? 'لم يدفعه البائع بعد (سجّلوا دفعه من «الحساب»)' : 'خذوه من البائع نقداً حين تسلّمونه البضاعة'}</span><b>${fmtMoney(sellerOwes)}</b></div>`
     : '';
 
   const notesHtml = order.special_notes
@@ -168,6 +219,8 @@ function orderCardHtml(order) {
         </div>
       </div>
       ${cashHtml}
+      ${returnFeeHtml}
+      ${sellerOwesHtml}
       ${notesHtml}
       ${failureHtml}
       <div class="card__foot">
@@ -208,6 +261,9 @@ function orderCopyText(order) {
   ];
   if (order.cash_to_collect > 0) {
     lines.push(`المبلغ المطلوب تحصيله: ${fmtMoney(order.cash_to_collect)}`);
+  }
+  if (order.direction === 'return' && Number(order.collect_from_seller) > 0) {
+    lines.push(`المبلغ المطلوب من البائع: ${fmtMoney(order.collect_from_seller)}`);
   }
   if (order.special_notes) {
     lines.push(`ملاحظات: ${order.special_notes}`);
@@ -365,11 +421,11 @@ function bounceToLoginIfSessionLost() {
   return false;
 }
 
-/** كل صفحات حالة واحدة — لا أولاها وحدها. */
-async function loadAllWithStatus(status, days) {
+/** كل صفحات حالة واحدة — لا أولاها وحدها. [extra] معامل إضافي للـ API. */
+async function loadAllWithStatus(status, days, extra = '') {
   const all = [];
   for (let page = 1; ; page++) {
-    const r = await apiFetchJson(`/delivery-orders/?status=${status}&page_size=100&page=${page}${days ? `&days=${days}` : ''}`);
+    const r = await apiFetchJson(`/delivery-orders/?status=${status}&page_size=100&page=${page}${days ? `&days=${days}` : ''}${extra}`);
     all.push(...(r.results || r || []));
     if (!r.next) return all;
   }
@@ -380,11 +436,15 @@ async function loadOrders() {
   state.error = null;
   renderOrders();
   try {
-    const tab = TABS.find((t) => t.key === state.tab);
+    const tab = currentTab();
+    if (tab.account) return;
     // فلترة الحالة تتم بجلب كل حالة على حدة ودمجها، لأن الـ API يقبل قيمة
     // واحدة لكل معامل status — التبويبات تحتاج أكثر من حالة أحياناً.
-    const results = await Promise.all(tab.statuses.map((s) => loadAllWithStatus(s, tab.days)));
-    const merged = results.flat();
+    const requests = tab.statuses.map((s) => loadAllWithStatus(s, tab.days));
+    // الإرجاعات المنتهية تُعرض مع المكتملة، لا مع النشطة.
+    if (tab.days) requests.push(loadAllWithStatus('delivered', tab.days, '&direction=return'));
+    const results = await Promise.all(requests);
+    const merged = results.flat().filter((o) => (tab.days ? true : !isFinishedReturn(o)));
     merged.sort((a, b) => new Date(b.assigned_at) - new Date(a.assigned_at));
     state.orders = merged;
   } catch (e) {
@@ -396,18 +456,47 @@ async function loadOrders() {
   }
 }
 
-async function handleAction(action, id) {
+/** ماذا يحدث عند الضغط — يُسأل قبله، فلا تتحرّك أموال بضغطة خاطئة. */
+function confirmText(action, order, sellerPaid) {
+  const isReturn = order && order.direction === 'return';
+  if (action === 'pick-up' && isReturn) {
+    return 'تأكيد أنكم استلمتم البضاعة من الزبون لإعادتها للبائع؟ التأكيد يبدأ إرجاع مال الزبون.';
+  }
+  if (action === 'pick-up') return 'تأكيد أنكم استلمتم الطلب من البائع؟';
+  if (action === 'mark-arrived' && isReturn) {
+    if (sellerPaid === undefined) return 'تأكيد أنكم سلّمتم البضاعة للبائع؟';
+    return sellerPaid
+      ? `تأكيد أنكم سلّمتم البضاعة للبائع وأخذتم منه ${fmtMoney(order.collect_from_seller)} نقداً؟`
+      : `تأكيد أنكم سلّمتم البضاعة للبائع ولم يدفع ${fmtMoney(order.collect_from_seller)}؟ تُؤخذ لكم من محفظته.`;
+  }
+  if (action === 'mark-arrived') {
+    const cash = order && Number(order.cash_to_collect) > 0
+      ? ` وأنكم أخذتم ${fmtMoney(order.cash_to_collect)} نقداً` : '';
+    return `تأكيد أن الطلب وصل للزبون${cash}؟`;
+  }
+  return null;
+}
+
+async function handleAction(action, id, sellerPaid) {
+  const order = state.orders.find((o) => String(o.id) === String(id));
+  const question = confirmText(action, order, sellerPaid);
+  if (question && !window.confirm(question)) { renderOrders(); return; }
   let body;
   if (action === 'mark-failed') {
     const reason = (window.prompt('ما سبب تعذّر التوصيل؟ (الزبون غائب، العنوان خطأ...)') || '').trim();
     if (!reason) { renderOrders(); return; }
     body = JSON.stringify({ reason });
   }
+  if (sellerPaid !== undefined) {
+    body = JSON.stringify({ seller_paid: sellerPaid, ...(sellerPaid ? { collected: order.collect_from_seller } : {}) });
+  }
   try {
     await apiFetchJson(`/delivery-orders/${id}/${action}/`, { method: 'POST', body });
     await loadOrders();
   } catch (e) {
     if (bounceToLoginIfSessionLost()) return;
+    // ما على البائع تغيّر منذ حُمّلت القائمة: يُعاد تحميلها ليظهر المبلغ وزرّاه.
+    if (e.code === 'seller_owes') await loadOrders();
     state.error = e.message || 'فشل تنفيذ الإجراء';
     renderOrders();
   }
@@ -417,7 +506,7 @@ function startAutoRefresh() {
   stopAutoRefresh();
   // المكتملة لا تتغيّر وحدها، ونافذة مخفيّة لا يقرأها أحد.
   state.refreshTimer = setInterval(() => {
-    if (document.hidden || TABS.find((t) => t.key === state.tab).days) return;
+    if (document.hidden || currentTab().days || currentTab().account) return;
     loadOrders();
   }, 30000);
 }
@@ -427,13 +516,29 @@ function stopAutoRefresh() {
   state.refreshTimer = null;
 }
 
-function enterDashboard() {
-  const tokens = Auth.getTokens();
-  els.accountLabel.textContent = tokens?.username || '';
+/** يدخل البوابة بعد أن يتأكّد أن الحساب لشركة توصيل تعمل: موظف المنصة كان
+ * يرى هنا طلبات كل الشركات، والزبون طلباته. */
+async function enterDashboard() {
+  try {
+    await Account.loadMe();
+  } catch (e) {
+    if (ACCOUNT_REFUSED_CODES.includes(e.code)) {
+      Auth.logout();
+      throw e;
+    }
+    // عطل عابر: الطلبات تُحمَّل، و«الحساب» يعرض الخطأ حين يُفتح.
+    if (!Auth.isLoggedIn()) throw e;
+  }
+  els.accountLabel.textContent = Account.me ? Account.me.company.name : Auth.getTokens()?.username || '';
   showView('dashboard');
   renderTabs();
-  loadOrders();
+  openTab();
   startAutoRefresh();
+}
+
+function showLoginError(message) {
+  els.loginError.textContent = message;
+  els.loginError.classList.remove('hidden');
 }
 
 // ── الأحداث ──────────────────────────────────────────────────────────────
@@ -447,10 +552,9 @@ els.loginForm.addEventListener('submit', async (e) => {
     const username = document.getElementById('username').value.trim();
     const password = document.getElementById('password').value;
     await Auth.login(username, password);
-    enterDashboard();
+    await enterDashboard();
   } catch (err) {
-    els.loginError.textContent = err.message || 'فشل تسجيل الدخول';
-    els.loginError.classList.remove('hidden');
+    showLoginError(err.message || 'فشل تسجيل الدخول');
   } finally {
     els.loginButton.disabled = false;
     els.loginButton.textContent = 'دخول';
@@ -463,7 +567,7 @@ els.logoutButton.addEventListener('click', () => {
   showView('login');
 });
 
-els.refreshButton.addEventListener('click', loadOrders);
+els.refreshButton.addEventListener('click', openTab);
 
 els.governorateFilter.addEventListener('change', () => {
   state.governorate = els.governorateFilter.value;
@@ -487,13 +591,18 @@ els.ordersList.addEventListener('click', (e) => {
   }
 
   btn.disabled = true;
-  handleAction(btn.dataset.action, btn.dataset.id);
+  const { paid } = btn.dataset;
+  handleAction(btn.dataset.action, btn.dataset.id, paid === undefined ? undefined : paid === 'true');
 });
 
 // ── نقطة الانطلاق ─────────────────────────────────────────────────────────
 
+Account.bind();
 if (Auth.isLoggedIn()) {
-  enterDashboard();
+  enterDashboard().catch((e) => {
+    showView('login');
+    showLoginError(e.message || 'انتهت الجلسة — سجّل الدخول');
+  });
 } else {
   showView('login');
 }

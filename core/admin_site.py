@@ -81,6 +81,16 @@ def pending_corrections(request):
     return _count('WalletCorrection', status='pending') if request.user.is_superuser else ''
 
 
+def open_dues(request):
+    """Delivery fees sellers have not paid the companies yet (core/money/dues.py)."""
+    return _count('TripDue', settled_at__isnull=True)
+
+
+def pending_courier_entries(request):
+    """Delivery-company account entries waiting for a second person or the owner."""
+    return _count('CashSettlement', status='pending')
+
+
 def open_differences(request):
     """Bank checks whose difference nobody has explained yet (core/money)."""
     return _count('MoneySnapshot', open_difference=True)

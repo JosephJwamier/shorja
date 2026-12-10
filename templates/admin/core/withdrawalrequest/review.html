@@ -13,7 +13,11 @@
       </div>
       <div>
         <dt class="text-xs text-font-subtle-light dark:text-font-subtle-dark mb-1">المبلغ المطلوب</dt>
-        <dd class="font-semibold">{{ withdrawal.amount|iqd }} د.ع</dd>
+        <dd>{{ withdrawal.amount|iqd }} د.ع</dd>
+      </div>
+      <div>
+        <dt class="text-xs text-font-subtle-light dark:text-font-subtle-dark mb-1">حوّل له</dt>
+        <dd class="font-semibold">{{ withdrawal.net|iqd }} د.ع{% if withdrawal.fee %}<span class="text-xs font-normal"> بعد عمولة كي كارد {{ withdrawal.fee|iqd }}</span>{% endif %}</dd>
       </div>
       <div>
         <dt class="text-xs text-font-subtle-light dark:text-font-subtle-dark mb-1">رقم الحساب أو البطاقة</dt>
@@ -78,6 +82,14 @@
             <textarea name="admin_notes" id="admin_notes" rows="3"
                       class="w-full rounded-default border border-base-200 dark:border-base-700 bg-base-50 dark:bg-base-900 px-3 py-2 text-sm"></textarea>
           </div>
+          {% if not second_person %}
+          <div>
+            <label class="block text-sm font-medium mb-2" for="bank_fee">ما أخذته كي كارد على هذا التحويل (د.ع)</label>
+            <input name="bank_fee" id="bank_fee" inputmode="decimal" dir="ltr" value="{{ withdrawal.fee|iqd }}"
+                   class="w-full rounded-default border border-base-200 dark:border-base-700 bg-base-50 dark:bg-base-900 px-3 py-2 text-sm">
+            <p class="text-xs mt-1 text-font-subtle-light dark:text-font-subtle-dark">خُصم من صاحبه {{ withdrawal.fee|iqd }}. اكتب ما أخذته فعلاً إن اختلف: الفرق على حساب المنصة أو له.</p>
+          </div>
+          {% endif %}
           {% if withdrawal.first_approved_by %}
           <p class="text-sm">موافقة أولى: {{ withdrawal.first_approved_by }} في {{ withdrawal.first_approved_at|date:"Y-m-d H:i" }}.</p>
           {% endif %}

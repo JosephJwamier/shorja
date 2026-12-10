@@ -90,7 +90,7 @@ def unspent_topups(user):
         kind = t.transaction_type
         if kind in ('payment', 'installment') or (kind == 'deposit' and not t.auction_id):
             pot += t.amount
-        elif kind in ('purchase', 'deposit', 'penalty') or (
+        elif kind in ('purchase', 'deposit', 'penalty', 'courier_trip') or (
                 kind == 'storage_fee' and t.transfer_id and t.transfer.to_user_id == user.id) or (
                 kind == 'delivery_fee' and t.reservation_id and t.reservation.buyer_id == user.id):
             # A penalty records money that already left as a purchase.
@@ -106,9 +106,22 @@ def unspent_topups(user):
     return pot
 
 
+def courier_debt(user):
+    """What a delivery company still owes the platform in cash: its fees may
+    be spent or netted, not withdrawn, until it hands that over."""
+    company = getattr(user, 'delivery_company', None)
+    if company is None:
+        return Decimal('0.00')
+    from core.money import couriers
+    return max(couriers.debt(company), Decimal('0.00'))
+
+
 def not_withdrawable(user):
     """(amount, why) of what is in the wallet but may not leave it yet."""
+    from core.money import dues
     parts = [
+        (courier_debt(user), 'نقد توصيل لم تسلّمه شركتكم بعد'),
+        (dues.owed(user), 'أجرة توصيل عليك لم تدفعها بعد'),
         (earnings_still_disputable(user), 'أرباح لم تنتهِ مهلة النزاع عليها'),
         (wholesale_still_settling(user), 'ثمن جملة حُرِّر خلال آخر %d أيام' % WHOLESALE_WAIT.days),
         (unspent_topups(user), 'رصيد مشحون بالبطاقة للشراء لا للسحب'),
@@ -197,9 +210,12 @@ def first_approve(withdrawal, *, by):
 
 def _tell_owner(withdrawal, title, body):
     from ..notifications import notify_push
-    text = body.format(amount='{:,.0f}'.format(withdrawal.amount), last4=withdrawal.card_last4)
+    iqd = '{:,.0f}'.format
+    text = body.format(amount=iqd(withdrawal.amount), net=iqd(withdrawal.net), fee=iqd(withdrawal.fee),
+                       last4=withdrawal.card_last4)
     transaction.on_commit(lambda: notify_push(
-        withdrawal.user, title, text, data={'type': 'general', 'withdrawal_id': str(withdrawal.pk)}))
+        withdrawal.user, title, text,
+        data={'type': 'general', 'screen': 'wallet', 'withdrawal_id': str(withdrawal.pk)}))
 
 
 def tell_reviewers(withdrawal):
@@ -227,12 +243,14 @@ def cancel_withdrawal(withdrawal):
     return withdrawal
 
 
-def approve_withdrawal(withdrawal, *, reviewed_by, admin_notes='', risk_note='', batch=None):
+def approve_withdrawal(withdrawal, *, reviewed_by, admin_notes='', risk_note='', batch=None, bank_fee=None):
     """Settle the held funds (removes from both held_balance and balance)
     and record the payout. Raises WithdrawalReviewError if not pending.
     `batch` is the transfer list paying it, the only one that may decide it
     while that list is open; `risk_note` why it was approved despite the
-    «شحن ثم سحب» warning."""
+    «شحن ثم سحب» warning. `bank_fee` is what Qi Card took to send it, when that
+    is not what its owner was charged; a list settles that once for all of it."""
+    from core.money import withdraw_fees
     with transaction.atomic():
         current = _lock_pending(withdrawal, batch=batch)
         if reviewed_by is not None and needs_second_person(current, reviewed_by):
@@ -250,16 +268,27 @@ def approve_withdrawal(withdrawal, *, reviewed_by, admin_notes='', risk_note='',
         Transaction.objects.create(
             user=withdrawal.user,
             transaction_type='payout',  # money leaving balance to card
-            amount=withdrawal.amount,
+            amount=withdrawal.net,
             status='completed',
         )
-        _tell_owner(withdrawal, 'حُوّل مبلغ السحب', 'حُوّل {amount} د.ع إلى حسابك المنتهي بـ{last4}.')
+        if withdrawal.fee > 0:
+            Transaction.objects.create(
+                user=withdrawal.user, transaction_type='withdrawal_fee', amount=withdrawal.fee, status='completed')
+        if batch is None:
+            try:
+                withdrawal.bank_fee = withdraw_fees.taken_from(bank_fee, charged=withdrawal.fee, sent=withdrawal.net)
+            except withdraw_fees.FeeRefused as e:
+                raise WithdrawalReviewError(str(e)) from e
+            withdraw_fees.settle(withdrawal.fee, withdrawal.bank_fee)
+        _tell_owner(withdrawal, 'حُوّل مبلغ السحب', 'حُوّل {net} د.ع إلى حسابك المنتهي بـ{last4}.' + (
+            ' خُصمت من السحب عمولة كي كارد {fee} د.ع.' if withdrawal.fee > 0 else ''))
         withdrawal.status = 'approved'
         withdrawal.account_number = ''
         withdrawal.reviewed_by = reviewed_by
         withdrawal.reviewed_at = timezone.now()
         withdrawal.admin_notes = admin_notes
-        withdrawal.save(update_fields=['status', 'account_number', 'reviewed_by', 'reviewed_at', 'admin_notes'])
+        withdrawal.save(update_fields=['status', 'account_number', 'reviewed_by', 'reviewed_at', 'admin_notes',
+                                       'bank_fee'])
 
     return withdrawal
 

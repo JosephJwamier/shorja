@@ -165,6 +165,9 @@ class TransferBatch(models.Model):
                                 null=True, blank=True, related_name='+', verbose_name='علّمها محوَّلة')
     paid_at = models.DateTimeField('وقت التحويل', null=True, blank=True)
     bank_reference = models.CharField('رقم عملية البنك', max_length=100, blank=True)
+    # What Qi Card took for the whole list; what its people were charged is
+    # the sum of their requests' fees (core/money/withdraw_fees.py).
+    bank_fee = models.DecimalField('ما أخذته كي كارد', max_digits=12, decimal_places=2, null=True, blank=True)
 
     class Meta:
         app_label = 'core'
@@ -174,3 +177,69 @@ class TransferBatch(models.Model):
 
     def __str__(self):
         return f'قائمة تحويل #{self.pk} ({self.get_status_display()})'
+
+
+class WithdrawalFee(models.Model):
+    """عمولة كي كارد على السحب، يدفعها صاحبه (core/money/withdraw_fees.py). صف
+    واحد تغيّره الإدارة متى غيّرت كي كارد عمولتها، ويسري على ما يُطلب بعده."""
+    fixed = models.DecimalField('مبلغ ثابت على كل سحب', max_digits=10, decimal_places=2, default=Decimal('0.00'))
+    percent = models.DecimalField('نسبة من المبلغ (%)', max_digits=6, decimal_places=3, default=Decimal('0.000'))
+    updated_at = models.DateTimeField('آخر تغيير', auto_now=True)
+
+    class Meta:
+        app_label = 'core'
+        verbose_name = 'عمولة السحب'
+        verbose_name_plural = 'عمولة السحب'
+
+    def __str__(self):
+        parts = []
+        if self.fixed:
+            parts.append(f'{self.fixed:,.0f} د.ع')
+        if self.percent:
+            parts.append(f'{self.percent_text}%')
+        return ' + '.join(parts) or 'بلا عمولة'
+
+    @property
+    def percent_text(self):
+        """0.500 as 0.5, with a point whatever the page's language is."""
+        return f'{self.percent.normalize():f}'
+
+    @classmethod
+    def current(cls):
+        return cls.objects.get_or_create(pk=1)[0]
+
+
+class TripDue(models.Model):
+    """أجرة رحلة توصيل على بائع، يدفعها نقداً لسائق شركة التوصيل التي قامت بها
+    (core/money/dues.py). ما بقي منها = المبلغ − المدفوع، حتى تُغلق بدفعها أو
+    بإسقاطها."""
+    user = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.CASCADE,
+                             related_name='trip_dues', verbose_name='على من')
+    order = models.ForeignKey('core.DeliveryOrder', on_delete=models.CASCADE,
+                              related_name='dues', verbose_name='رحلة التوصيل')
+    amount = models.DecimalField('المبلغ', max_digits=14, decimal_places=2)
+    paid = models.DecimalField('دُفع منها', max_digits=14, decimal_places=2, default=Decimal('0.00'))
+    cash = models.DecimalField('منه نقداً للشركة', max_digits=14, decimal_places=2, default=Decimal('0.00'))
+    created_at = models.DateTimeField('منذ', auto_now_add=True)
+    settled_at = models.DateTimeField('أُغلق', null=True, blank=True, db_index=True)
+    waived = models.DecimalField('أُسقط منه', max_digits=14, decimal_places=2, default=Decimal('0.00'))
+    waived_by = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.SET_NULL,
+                                  null=True, blank=True, related_name='+', verbose_name='أسقطه')
+    waived_note = models.CharField('سبب الإسقاط', max_length=500, blank=True)
+
+    class Meta:
+        app_label = 'core'
+        ordering = ['-pk']
+        verbose_name = 'أجرة توصيل مستحقة'
+        verbose_name_plural = 'أجور توصيل مستحقة'
+
+    def __str__(self):
+        return f'{self.left:,.0f} د.ع على {self.user}'
+
+    @property
+    def left(self):
+        return self.amount - self.paid - self.waived
+
+    @property
+    def trip(self):
+        return 'أجرة الإرجاع إلى البائع' if self.order.direction == 'return' else 'أجرة التوصيل إلى الزبون'

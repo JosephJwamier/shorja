@@ -1,0 +1,47 @@
+{% extends 'admin/base.html' %}
+{% load admin_money %}
+
+{% comment %}
+حسابات شركات التوصيل (core/money/couriers.py): ما على كل شركة من نقد المنصة
+وما لها من أجور، والصافي بينهما. اسم الشركة يفتح حسابها.
+{% endcomment %}
+
+{% block title %}حسابات شركات التوصيل | {{ site_title }}{% endblock %}
+{% block extrahead %}{{ block.super }}{% include 'admin/people/_style.html' %}{% endblock %}
+{% block branding %}{% include "unfold/helpers/site_branding.html" %}{% endblock %}
+
+{% block content %}
+{% with card="pp-card border border-base-200 dark:border-base-700 bg-white dark:bg-base-800 p-5" sub="text-xs text-font-subtle-light dark:text-font-subtle-dark" %}
+<div class="flex flex-col gap-6">
+  <div class="{{ card }}">
+    <h1 class="text-lg font-semibold">حسابات شركات التوصيل</h1>
+    <p class="{{ sub }} mt-1">على الشركات {{ total_debt|iqd }} د.ع نقداً للمنصة · لها {{ total_wallet|iqd }} د.ع أجوراً · ومعها {{ total_in_hand|iqd }} د.ع لم يؤكّدها الزبائن بعد.</p>
+  </div>
+
+  <div class="{{ card }}">
+    {% if rows %}
+    <table class="pp-table">
+      <tr><th>الشركة</th><th>عليها</th><th>معها، لم يؤكّده الزبون</th><th>لها</th><th>الصافي</th><th>أقدم نقد</th><th></th></tr>
+      {% for r in rows %}
+      <tr>
+        <td><a class="text-primary-600 font-semibold" href="{% url 'admin-money-courier' r.company.pk %}">{{ r.company.name }}</a>
+          {% if not r.company.is_active %}<span class="pp-chip">موقوفة</span>{% endif %}</td>
+        <td class="pp-num">{{ r.debt|iqd_abs }}{% if r.debt < 0 %} <span class="{{ sub }}">سلّمتها مقدّماً</span>{% endif %}</td>
+        <td class="pp-num">{{ r.cash_in_hand|iqd }}</td>
+        <td class="pp-num">{{ r.wallet|iqd }}</td>
+        <td class="pp-num">{{ r.net|iqd_abs }} <span class="{{ sub }}">{% if r.net > 0 %}لها{% elif r.net < 0 %}عليها{% endif %}</span></td>
+        <td>{% if r.oldest_days is not None %}{% if r.oldest_days %}{{ r.oldest_days|days_ar }}{% else %}اليوم{% endif %}{% else %}—{% endif %}</td>
+        <td>
+          {% if r.over_limit %}<span class="pp-chip pp-chip-red">فوق الحدّ</span>{% endif %}
+          {% if r.late %}<span class="pp-chip pp-chip-red">نقد متأخّر</span>{% endif %}
+          {% if r.pending_count %}<span class="pp-chip">{{ r.pending_count }} تنتظر موافقة</span>{% endif %}
+          {% if r.disputed_count %}<span class="pp-chip pp-chip-red">{{ r.disputed_count }} اعتراض</span>{% endif %}
+        </td>
+      </tr>
+      {% endfor %}
+    </table>
+    {% else %}<p class="{{ sub }}">لا شركات توصيل بعد.</p>{% endif %}
+  </div>
+</div>
+{% endwith %}
+{% endblock %}

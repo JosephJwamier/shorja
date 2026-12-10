@@ -186,6 +186,9 @@ def _apply(intent):
     )
     wallet = get_or_create_wallet(intent.user)
     wallet.credit(credited)
+    # The delivery fees they owe come out of it first.
+    from core.money import dues
+    dues.collect_later(intent.user)
 
     # What reached the wallet, not what the card paid: the card-money rule in
     # services/withdrawals.py (unspent_topups) counts this amount.

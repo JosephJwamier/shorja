@@ -78,6 +78,9 @@ def sections():
         ]),
         ('الطلبات', [
             _table('الحجوزات', 'shopping_cart', 'core.reservation'),
+            _page('توزيع التوصيل', 'alt_route', reverse('admin-dispatch'),
+                  allowed=lambda request: can_open(request.user, 'core.deliveryorder')
+                  or can_open(request.user, 'core.deliverycompany')),
             _table('طلبات التوصيل', 'package_2', 'core.deliveryorder'),
             _table('دفعات التوصيل المجمّعة', 'merge_type', 'core.deliverybatch'),
             _table('النزاعات', 'balance', 'core.dispute'),
@@ -90,9 +93,16 @@ def sections():
                   badge='core.admin_site.open_differences', badge_variant='danger'),
             _page('قائمة تحويل اليوم', 'outbox', reverse('admin-money-transfers'),
                   allowed=_perm('core.change_withdrawalrequest')),
+            _page('حسابات شركات التوصيل', 'local_shipping', reverse('admin-money-couriers'),
+                  allowed=lambda request: can_open(request.user, 'core.cashsettlement')
+                  or can_open(request.user, 'core.deliverycompany'),
+                  badge='core.admin_site.pending_courier_entries', badge_variant='warning'),
             _page('قيود التصحيح', 'edit_note', reverse('admin-money-corrections'),
                   allowed=lambda request: can_open(request.user, 'core.walletcorrection'),
                   badge='core.admin_site.pending_corrections', badge_variant='warning'),
+            _page('أجور توصيل على البائعين', 'request_quote', reverse('admin-money-dues'),
+                  allowed=_perm('core.view_moneysnapshot'),
+                  badge='core.admin_site.open_dues', badge_variant='warning'),
             _page('التقرير الشهري', 'calendar_month', reverse('admin-money-month'),
                   allowed=_perm('core.view_moneysnapshot')),
             _table('المحافظ', 'account_balance_wallet', 'core.wallet'),
@@ -105,7 +115,7 @@ def sections():
             _table('إرجاعات التمويل', 'undo', 'core.installmentreversal'),
             _table('صفقات الجملة', 'swap_horiz', 'core.itemtransfer'),
             _table('رسوم التخزين', 'warehouse', 'core.storagefeepayment'),
-            _table('التسويات النقدية', 'price_check', 'core.cashsettlement'),
+            _table('حركات شركات التوصيل', 'price_check', 'core.cashsettlement'),
         ]),
         ('الناس', [
             # Every staff member may search; the page shows only what they may open.
