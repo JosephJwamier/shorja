@@ -6,7 +6,7 @@ import pytest
 from asgiref.sync import async_to_sync
 from rest_framework.test import APIClient
 
-from core.models import LiveSession, LiveSessionComment, LiveSessionModerator
+from core.models import LiveSession, LiveSessionComment, LiveSessionLike, LiveSessionModerator
 from core.tests.test_live_shopping import make_session, make_store, make_user
 
 pytestmark = pytest.mark.django_db
@@ -41,7 +41,34 @@ def test_hearts_are_counted_and_broadcast(live):
     assert r.status_code == 200 and r.data['counted'] == 7
     session.refresh_from_db()
     assert session.hearts_count == 7
-    b.assert_called_once_with(session.id, 'hearts', {'count': 7, 'user_id': viewer.id})
+    b.assert_any_call(session.id, 'hearts', {'count': 7, 'user_id': viewer.id})
+
+
+def test_whoever_sends_hearts_is_an_admirer_once(live):
+    from django.core.cache import cache
+    _, session = live
+    viewer = make_user('li_admirer')
+    url = f'/api/live-sessions/{session.id}/'
+    with patch('core.views.broadcast_live_event') as b:
+        for _ in range(3):
+            cache.clear()   # the next second
+            r = api(viewer).post(url + 'hearts/', {'count': 9}, format='json')
+            assert (r.data['is_liked'], r.data['likes_count']) == (True, 1)
+    session.refresh_from_db()
+    assert (session.likes_count, session.hearts_count) == (1, 27)
+    assert list(LiveSessionLike.objects.values_list('session', 'user')) == [(session.id, viewer.id)]
+    assert _events(b).count('like_update') == 1   # the room is told once
+    assert api(viewer).get(url).data['is_liked_by_me'] is True
+
+
+def test_the_like_button_after_hearts_adds_no_second_like(live):
+    _, session = live
+    viewer = make_user('li_both')
+    url = f'/api/live-sessions/{session.id}/'
+    api(viewer).post(url + 'hearts/', {'count': 1}, format='json')
+    assert api(viewer).post(url + 'like/').data['likes_count'] == 1
+    assert api(viewer).post(url + 'unlike/').data['likes_count'] == 0
+    assert not LiveSessionLike.objects.exists()
 
 
 def test_a_batch_is_capped(live):

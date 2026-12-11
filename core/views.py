@@ -53,8 +53,8 @@ from rest_framework.permissions import IsAuthenticated, AllowAny,IsAdminUser
 from rest_framework.pagination import PageNumberPagination
 from django_filters.rest_framework import DjangoFilterBackend
 from django.db import transaction, IntegrityError
-from django.db.models import Q, Count, DecimalField, ExpressionWrapper, F, Exists, OuterRef, Prefetch, Subquery, Value
-from django.db.models.functions import Greatest
+from django.db.models import Q, Count, DecimalField, ExpressionWrapper, F, Exists, FloatField, Max, OuterRef, Prefetch, Subquery, Value
+from django.db.models.functions import Cast, Greatest
 from django.core.cache import cache
 from django.shortcuts import get_object_or_404
 from django.utils import timezone
@@ -296,40 +296,50 @@ def _limit(request, default=50, most=200):
 
 # A map shows its closest pins; an unbounded radius asked for every row.
 MAX_NEARBY = 100
-MAX_NEARBY_SCANNED = 2000
 
 
 def filter_by_proximity(queryset, lat, lng, radius_km, location_attr):
-    """Filter a queryset by proximity using a bounding box (DB) then Haversine (Python)."""
+    """The closest MAX_NEARBY within `radius_km`, nearest first, each with its
+    `distance_km`.
+
+    The database picks them. It used to hand over the first two thousand rows
+    of the area in no order at all and the closest were looked for among those:
+    in a full city most of the nearest were never seen, and nothing new was.
+
+    Apps before build 11 ask here; newer ones ask /api/map/.
+    """
     lat, lng, radius_km = float(lat), float(lng), float(radius_km)
-    lat_rad = math.radians(lat)
-    cos_lat = math.cos(lat_rad) or 1e-10
+    if not all(math.isfinite(number) for number in (lat, lng, radius_km)):
+        raise ValueError('coordinates')
+    cos_lat = math.cos(math.radians(lat)) or 1e-10
     lat_delta = radius_km / 111.0
     lng_delta = radius_km / (111.0 * cos_lat)
 
-    queryset = queryset.filter(**{
-        f'{location_attr}__latitude__isnull': False,
+    north = Cast(F(f'{location_attr}__latitude'), FloatField()) - Value(lat)
+    east = (Cast(F(f'{location_attr}__longitude'), FloatField()) - Value(lng)) * Value(cos_lat)
+    closest = queryset.filter(**{
         f'{location_attr}__latitude__gte': lat - lat_delta,
         f'{location_attr}__latitude__lte': lat + lat_delta,
         f'{location_attr}__longitude__gte': lng - lng_delta,
         f'{location_attr}__longitude__lte': lng + lng_delta,
-    })
+    }).annotate(away=north * north + east * east).order_by('away', 'pk')[:MAX_NEARBY]
 
     result = []
-    attrs = location_attr.split('__')
-    for obj in queryset[:MAX_NEARBY_SCANNED]:
-        loc = obj
-        for attr in attrs:
-            loc = getattr(loc, attr, None)
-            if loc is None:
-                break
-        if loc and loc.latitude and loc.longitude:
-            dist = haversine_distance(lat, lng, float(loc.latitude), float(loc.longitude))
-            if dist <= radius_km:
-                obj.distance_km = round(dist, 2)
-                result.append(obj)
+    for obj in closest:
+        loc = getattr(obj, location_attr)
+        dist = haversine_distance(lat, lng, float(loc.latitude), float(loc.longitude))
+        if dist <= radius_km:
+            obj.distance_km = round(dist, 2)
+            result.append(obj)
+    return sorted(result, key=lambda x: x.distance_km)
 
-    return sorted(result, key=lambda x: x.distance_km)[:MAX_NEARBY]
+
+def _review_counts(items):
+    """{item id: its reviews}, in one query, for ItemSerializer's context."""
+    counts = dict(ProductReview.objects.filter(item__in=items).order_by().values_list(
+        'item').annotate(n=Count('pk')))
+    return {item.pk: counts.get(item.pk, 0) for item in items}
+
 
 class IsSuperAdmin(permissions.BasePermission):
     """
@@ -590,14 +600,65 @@ class ItemViewSet(viewsets.ModelViewSet):
             | Q(status__in=['confirmed', 'completed'], payment_released_to_seller=False)
         ).exists()
 
+    @staticmethod
+    def _image_ids(raw):
+        """`remove_image_ids` as the app sends it ("4,9") or as a list."""
+        if raw in (None, ''):
+            return set()
+        parts = raw if isinstance(raw, (list, tuple)) else str(raw).split(',')
+        return {int(part) for part in parts if str(part).strip()}
+
     def update(self, request, *args, **kwargs):
+        """The edit screen's one save: the fields, and the pictures with them.
+
+        Pictures added and removed used to be ignored — and the seller told
+        «تم حفظ التعديلات». They are applied in the same transaction as the
+        fields, so a refused edit changes nothing at all."""
+        item = self.get_object()
         # People have put money on what the listing says it is.
-        if self._auction_is_being_bid_on(self.get_object()):
+        if self._auction_is_being_bid_on(item):
             return Response({
                 'success': False,
                 'message': 'لا يمكن تعديل المنتج وعليه مزايدات',
             }, status=status.HTTP_400_BAD_REQUEST)
-        return super().update(request, *args, **kwargs)
+        try:
+            removing = self._image_ids(request.data.get('remove_image_ids'))
+        except (TypeError, ValueError):
+            return Response({'success': False, 'message': 'أرقام الصور غير صالحة'},
+                            status=status.HTTP_400_BAD_REQUEST)
+        adding = request.FILES.getlist('images')
+        # This item's pictures only; another item's id is not ours to remove.
+        kept = list(ItemImage.objects.filter(item=item).values_list('id', flat=True))
+        removing = [pk for pk in kept if pk in removing]
+        if (removing or adding) and len(kept) - len(removing) + len(adding) < 1:
+            return Response({'success': False, 'message': 'يجب أن تبقى صورة واحدة على الأقل'},
+                            status=status.HTTP_400_BAD_REQUEST)
+
+        serializer = self.get_serializer(item, data=request.data, partial=kwargs.pop('partial', False))
+        serializer.is_valid(raise_exception=True)
+        image_errors = []
+        with transaction.atomic():
+            self.perform_update(serializer)
+            if removing:
+                ItemImage.objects.filter(item=item, id__in=removing).delete()
+            if adding:
+                _, image_errors = self.handle_image_uploads(item, request)
+                if removing and not ItemImage.objects.filter(item=item).exists():
+                    # The old ones went and none of the new ones came:
+                    # undo the whole save rather than leave a bare product.
+                    transaction.set_rollback(True)
+                    return Response({
+                        'success': False,
+                        'message': image_errors[0] if image_errors
+                        else 'يجب أن تبقى صورة واحدة على الأقل',
+                        'image_errors': image_errors,
+                    }, status=status.HTTP_400_BAD_REQUEST)
+
+        # Read again: the item came with its old pictures prefetched.
+        answer = dict(self.get_serializer(self.get_queryset().get(pk=item.pk)).data)
+        if image_errors:
+            answer['image_errors'] = image_errors
+        return Response(answer)
 
     def perform_update(self, serializer):
         """
@@ -627,11 +688,15 @@ class ItemViewSet(viewsets.ModelViewSet):
         created_images = []
         errors = []
 
-        # For the product, not for each request to add some.
-        room = max(MAX_IMAGES_PER_REQUEST - item.images.count(), 0)
+        # For the product, not for each request to add some. Counted afresh:
+        # `item.images` may be a prefetched list from before an edit removed some.
+        stored = ItemImage.objects.filter(item=item)
+        room = max(MAX_IMAGES_PER_REQUEST - stored.count(), 0)
         if len(images) > room:
             errors.append('%d صورة للمنتج كحد أقصى' % MAX_IMAGES_PER_REQUEST)
             images = images[:room]
+        # After the pictures already there, not mixed in among them.
+        first = (stored.aggregate(last=Max('order'))['last'] or 0) + 1 if stored.exists() else 0
 
         for idx, image in enumerate(images):
             try:
@@ -639,7 +704,7 @@ class ItemViewSet(viewsets.ModelViewSet):
                 item_image = ItemImage.objects.create(
                     item=item,
                     image=image,
-                    order=idx
+                    order=first + idx
                 )
                 created_images.append(item_image)
             except DjangoValidationError as exc:
@@ -1161,9 +1226,11 @@ class ItemViewSet(viewsets.ModelViewSet):
         try:
             queryset = Item.objects.filter(
                 open_seller_q('owner'), status='active', current_location__isnull=False
-            ).select_related('current_location', 'owner', 'category').prefetch_related('images')
-            results = filter_by_proximity(queryset, lat, lng, radius, 'current_location')
-            data = ItemSerializer(results, many=True, context={'request': request}).data
+            )
+            results = filter_by_proximity(
+                item_related(queryset), lat, lng, radius, 'current_location')
+            data = ItemSerializer(results, many=True, context={
+                'request': request, '_item_reviews': _review_counts(results)}).data
             return Response({
                 'success': True,
                 'message': f'تم العثور على {len(data)} منتج قريب',
@@ -1533,7 +1600,7 @@ class FixedPriceListingViewSet(SafeRankingCacheMixin, viewsets.ReadOnlyModelView
         if cached is not None:
             return cached
 
-        affinity, governorate, gender, base_qs = self._ranking_inputs(user)
+        affinity, governorate, gender, crossed, base_qs = self._ranking_inputs(user)
         if authenticated:
             base_qs = base_qs.exclude(item__reservations__buyer=user)
 
@@ -1555,51 +1622,97 @@ class FixedPriceListingViewSet(SafeRankingCacheMixin, viewsets.ReadOnlyModelView
 
         candidates = [self._candidate(row) for row in rows.values()]
         ranked = diversify(rank(candidates, affinity=affinity, governorate=governorate,
-                                now=timezone.now(), gender=gender))
+                                now=timezone.now(), gender=gender, crossed=crossed))
         ordered_ids = [c.pk for c in ranked][:self.RECOMMENDED_POOL_SIZE]
 
         self._cache_set(cache_key, ordered_ids, self.RECOMMENDED_CACHE_TTL)
         return ordered_ids
 
-    # What one ranking row reads. The three audiences are the category's,
-    # its parent's and its grandparent's: the nearest that is not 'all' wins,
-    # as in Category.effective_audience, without a query per row.
+    # What one ranking row reads. The audiences are the item's own, then its
+    # category's, the parent's and the grandparent's. The seller's choice wins,
+    # «للجميع» included; with none, the nearest category that is not 'all', as
+    # in Category.effective_audience, without a query per row.
     CANDIDATE_FIELDS = ('pk', 'item__category_id', 'item__category__parent_id', 'item__owner_id',
                         'item__rating', 'n_reviews', 'created_at',
-                        'item__current_location__state',
+                        'item__current_location__state', 'item__audience',
                         'item__category__audience', 'item__category__parent__audience',
                         'item__category__parent__parent__audience')
 
     @staticmethod
     def _candidate(row):
         from .services.home_ranking import Candidate
-        pk, cat, parent, owner, rating, n, created, state, *audiences = row
-        audience = next((a for a in audiences if a and a != 'all'), 'all')
+        pk, cat, parent, owner, rating, n, created, state, chosen, *inherited = row
+        audience = chosen or next((a for a in inherited if a and a != 'all'), 'all')
         return Candidate(pk=pk, category_id=cat, parent_category_id=parent, owner_id=owner,
                          rating=float(rating or 0), reviews=n or 0, created_at=created,
                          governorate=state or '', audience=audience)
 
     def _ranking_inputs(self, user):
-        """(affinity, governorate, gender, listings) for ordering the home page
-        for this person. Their own items are never offered back to them.
+        """(affinity, governorate, gender, crossed, listings) for ordering the
+        home page for this person. Their own items are never offered back to
+        them. `crossed` is _crossed_categories.
 
         Someone with no interests yet borrows those of people of their own
         sex (_cohort_affinity), so a new account opens on something likelier
         than the newest of everything. It is a seed, not a claim: the first
         thing they open becomes real affinity and replaces it."""
-        affinity, governorate, gender = {}, '', ''
+        affinity, governorate, gender, crossed = {}, '', '', frozenset()
         base_qs = self.get_queryset().filter(item__status='active')
         if getattr(user, 'is_authenticated', False):
             gender = getattr(user, 'gender', '') or ''
             affinity = dict(UserCategoryAffinity.objects.filter(user=user, score__gt=0)
                             .values_list('category_id', 'score'))
+            # Before the borrowed ones below: what others of their sex like
+            # says nothing about what this person looked at.
+            crossed = self._crossed_categories(user, gender, affinity)
             if not affinity:
                 affinity = self._cohort_affinity(gender)
             governorate = (Location.objects.filter(user=user, is_active=True)
                            .order_by('-is_primary', '-created_at')
                            .values_list('state', flat=True).first()) or ''
             base_qs = base_qs.exclude(item__owner=user)
-        return affinity, governorate, gender, base_qs
+        return affinity, governorate, gender, crossed, base_qs
+
+    # An opened product speaks for this long. Interest scores fade on their own.
+    CROSSED_DAYS = 30
+
+    def _crossed_categories(self, user, gender, affinity):
+        """Ids of the categories where this person looked at what was made for
+        the other sex, so it is not pushed down for them there: a category that
+        is itself the other sex's («ملابس نسائية») once they care about it, with
+        all under it; and any other («حقائب») once they opened an item whose
+        seller said it is for the other sex.
+
+        Caring about a category for everyone is not enough. The interests
+        picker offers only the roots, so a man who picked «ملابس وأزياء» used
+        to have women's clothes ranked as if he had asked for them."""
+        from .services.home_ranking import AUDIENCE_FOR
+        if gender not in AUDIENCE_FOR:
+            return frozenset()
+        other = 'women' if AUDIENCE_FOR[gender] == 'men' else 'men'
+        tree = {pk: (parent, audience) for pk, parent, audience
+                in Category.objects.values_list('pk', 'parent_id', 'audience')}
+
+        def line(pk):
+            """The category, then its ancestors."""
+            for _ in range(10):
+                if pk not in tree:
+                    return
+                yield pk
+                pk = tree[pk][0]
+
+        def made_for(pk):
+            return next((tree[p][1] for p in line(pk) if tree[p][1] != 'all'), 'all')
+
+        liked = {pk for pk in affinity if made_for(pk) == other}
+        crossed = {pk for pk in tree
+                   if made_for(pk) == other and not liked.isdisjoint(line(pk))} if liked else set()
+        crossed.update(
+            ListingView.objects.filter(
+                user=user, item__audience=other,
+                viewed_at__gte=timezone.now() - timedelta(days=self.CROSSED_DAYS))
+            .values_list('item__category_id', flat=True))
+        return crossed
 
     COHORT_TOP_CATEGORIES = 8
     # One person is a taste, not a pattern.
@@ -1663,13 +1776,13 @@ class FixedPriceListingViewSet(SafeRankingCacheMixin, viewsets.ReadOnlyModelView
         if cached is not None:
             return cached
 
-        affinity, governorate, gender, base_qs = self._ranking_inputs(user)
+        affinity, governorate, gender, crossed, base_qs = self._ranking_inputs(user)
         newest = base_qs.order_by('-created_at', '-pk')
         rows = list(newest.annotate(n_reviews=Count('item__product_reviews', distinct=True))
                     .values_list(*self.CANDIDATE_FIELDS)[:self.DISCOVER_POOL_SIZE])
         ordered = discover_order([self._candidate(row) for row in rows],
                                  affinity=affinity, governorate=governorate,
-                                 now=timezone.now(), gender=gender)
+                                 now=timezone.now(), gender=gender, crossed=crossed)
         ordered_ids = [c.pk for c in ordered]
         if len(rows) == self.DISCOVER_POOL_SIZE:
             # Same order, same filter: the slice starts where the pool ended.
@@ -3848,15 +3961,20 @@ class LiveSessionViewSet(mixins.CreateModelMixin, mixins.RetrieveModelMixin,
             'data': ReservationSerializer(reservation, context={'request': request}).data
         }, status=status.HTTP_201_CREATED)
 
-    @action(detail=True, methods=['post'])
-    def like(self, request, pk=None):
-        """Like this live session"""
-        session = self.get_object()
-        _, created = LiveSessionLike.objects.get_or_create(session=session, user=request.user)
+    @staticmethod
+    def _add_like(session, user):
+        """Makes `user` one of the stream's admirers, once."""
+        _, created = LiveSessionLike.objects.get_or_create(session=session, user=user)
         if created:
             LiveSession.objects.filter(pk=session.pk).update(likes_count=F('likes_count') + 1)
             session.refresh_from_db(fields=['likes_count'])
             broadcast_live_event(session.id, 'like_update', {'likes_count': session.likes_count})
+
+    @action(detail=True, methods=['post'])
+    def like(self, request, pk=None):
+        """Like this live session"""
+        session = self.get_object()
+        self._add_like(session, request.user)
 
         return Response({
             'success': True,
@@ -3872,7 +3990,8 @@ class LiveSessionViewSet(mixins.CreateModelMixin, mixins.RetrieveModelMixin,
     @action(detail=True, methods=['post'])
     def hearts(self, request, pk=None):
         """Floating hearts: `count` taps since the last batch. Everyone in
-        the room sees them fly; the total feeds the seller's summary."""
+        the room sees them fly; the total feeds the seller's summary. Whoever
+        taps them likes the stream, so they count as a like too, however many."""
         from django.core.cache import cache
         session = self.get_object()
         if session.status != 'live':
@@ -3887,10 +4006,11 @@ class LiveSessionViewSet(mixins.CreateModelMixin, mixins.RetrieveModelMixin,
         # its extra taps are just not counted.
         if not cache.add(f'live-hearts:{session.id}:{request.user.id}', 1,
                          self.HEARTS_BATCH_EVERY_SECONDS):
-            return Response({'success': True, 'counted': 0})
+            return Response({'success': True, 'counted': 0, 'likes_count': session.likes_count})
         LiveSession.objects.filter(pk=session.pk).update(hearts_count=F('hearts_count') + count)
         broadcast_live_event(session.id, 'hearts', {'count': count, 'user_id': request.user.id})
-        return Response({'success': True, 'counted': count})
+        self._add_like(session, request.user)
+        return Response({'success': True, 'counted': count, 'is_liked': True, 'likes_count': session.likes_count})
 
     @action(detail=True, methods=['post', 'delete'], url_path='pin-comment')
     def pin_comment(self, request, pk=None):
@@ -10218,7 +10338,9 @@ class UserStoreViewSet(viewsets.ModelViewSet):
             queryset = UserStore.objects.filter(
                 is_active=True, default_location__isnull=False, user__is_active=True
             ).select_related('default_location', 'user')
-            results = filter_by_proximity(queryset, lat, lng, radius, 'default_location')
+            results = filter_by_proximity(
+                user_related(with_store_numbers(queryset, request.user), 'default_location__user'),
+                lat, lng, radius, 'default_location')
             data = UserStoreSerializer(results, many=True, context={'request': request}).data
             return Response({
                 'success': True,
@@ -10379,9 +10501,11 @@ class LocationViewSet(viewsets.ModelViewSet):
         try:
             queryset = Item.objects.filter(
                 open_seller_q('owner'), status='active', current_location__isnull=False
-            ).select_related('current_location', 'owner', 'category').prefetch_related('images')
-            results = filter_by_proximity(queryset, lat, lng, radius, 'current_location')
-            data = ItemSerializer(results, many=True, context={'request': request}).data
+            )
+            results = filter_by_proximity(
+                item_related(queryset), lat, lng, radius, 'current_location')
+            data = ItemSerializer(results, many=True, context={
+                'request': request, '_item_reviews': _review_counts(results)}).data
             return Response({
                 'success': True,
                 'message': f'تم العثور على {len(data)} منتج قريب',
@@ -10419,7 +10543,9 @@ class LocationViewSet(viewsets.ModelViewSet):
             queryset = UserStore.objects.filter(
                 is_active=True, default_location__isnull=False, user__is_active=True
             ).select_related('default_location', 'user')
-            results = filter_by_proximity(queryset, lat, lng, radius, 'default_location')
+            results = filter_by_proximity(
+                user_related(with_store_numbers(queryset, request.user), 'default_location__user'),
+                lat, lng, radius, 'default_location')
             data = UserStoreSerializer(results, many=True, context={'request': request}).data
             return Response({
                 'success': True,

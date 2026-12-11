@@ -58,4 +58,8 @@ def app_version(request):
         # فارغ قبل النشر في المتجر: يعرض التطبيق الرسالة بلا زرّ بدل زرٍّ
         # يقود إلى صفحة غير موجودة.
         'store_url': store_url,
+        # من أين تُرسم أرض الخريطة. هنا لأن كل إقلاع يسأل هذا السؤال: فتغيير
+        # المصدر سطرٌ في .env لا نسخة جديدة على كل هاتف. `pmtiles` فارغ =
+        # الصور من `raster`.
+        'map': {'pmtiles': settings.MAP_PMTILES_URL, 'raster': settings.MAP_RASTER_URL},
     })

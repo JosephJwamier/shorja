@@ -11,7 +11,8 @@ from django.utils import timezone
 from rest_framework.test import APIClient
 
 from core.models import (
-    Category, FixedPriceListing, Item, Location, Reservation, User, UserCategoryAffinity,
+    Category, FixedPriceListing, Item, ListingView, Location, Reservation, User,
+    UserCategoryAffinity,
 )
 from core.services.home_ranking import (
     BAND_INTEREST, BAND_NEAR, BAND_OTHER_SEX, BAND_REST, Candidate, band, discover_order, rank,
@@ -51,10 +52,10 @@ def place(user, state):
         contact_person='p', contact_phone='07701234567', is_primary=True)
 
 
-def listing(owner, cat, *, status='active', location=None, title='منتج'):
+def listing(owner, cat, *, status='active', location=None, title='منتج', audience=''):
     item = Item.objects.create(owner=owner, title=title, description='d', category=cat,
                                condition='new', quantity=3, status=status,
-                               current_location=location)
+                               audience=audience, current_location=location)
     return FixedPriceListing.objects.create(item=item, price=Decimal(1000),
                                             deposit_amount=0, deposit_percentage=0)
 
@@ -84,16 +85,20 @@ def test_without_a_gender_the_audience_changes_nothing():
     assert ranked[0].score == ranked[1].score
 
 
-def test_interest_overrules_the_other_sex_penalty():
-    # He opened bags (category 5): women's bags are no longer pushed down.
+def test_looking_at_womens_bags_lifts_the_penalty_liking_bags_does_not():
     bag, plain = cand(1, cat=5, audience='women'), cand(2, cat=5, audience='all')
-    rank([bag, plain], affinity={5: 3}, governorate='', now=NOW, gender='male')
+    args = dict(affinity={5: 3}, governorate='', now=NOW, gender='male')
+    rank([bag, plain], **args)
+    assert bag.score == pytest.approx(plain.score - 30)
+    rank([bag, plain], crossed={5}, **args)
     assert bag.score == plain.score
 
 
 def test_the_four_bands():
     args = dict(affinity={7: 2}, governorate='Basra', gender='male')
-    assert band(cand(1, cat=7, audience='women'), **args) == BAND_INTEREST
+    assert band(cand(1, cat=7), **args) == BAND_INTEREST
+    assert band(cand(1, cat=7, audience='women'), **args) == BAND_OTHER_SEX
+    assert band(cand(1, cat=7, audience='women'), crossed={7}, **args) == BAND_INTEREST
     assert band(cand(2, cat=8, gov='Basra'), **args) == BAND_NEAR
     assert band(cand(3, cat=8), **args) == BAND_REST
     assert band(cand(4, cat=8, audience='women', gov='Basra'), **args) == BAND_OTHER_SEX
@@ -201,6 +206,131 @@ def test_one_person_is_not_a_cohort():
     FixedPriceListing.objects.filter(pk=bag.pk).update(created_at=NOW - timedelta(days=3))
     watch = listing(seller, watches)
     assert ids(api(make_user('n2', gender='female')).get(DISCOVER))[0] == watch.id
+
+
+# ── who the item is for: the seller's choice ────────────────────────────
+
+def shoes_for_each(seller, cat):
+    """Women's, for everyone, men's — in this order, so with nothing else to
+    go by the newest, the men's, would lead."""
+    return (listing(seller, cat, title='نسائي', audience='women'),
+            listing(seller, cat, title='للجميع'),
+            listing(seller, cat, title='رجالي', audience='men'))
+
+
+def test_the_sellers_choice_orders_a_category_made_for_everyone():
+    seller, shoes = make_user('a_seller'), category('shoes')
+    women, every, men = shoes_for_each(seller, shoes)
+    assert ids(api(make_user('a_m', 'male')).get(DISCOVER)) == [men.id, every.id, women.id]
+    assert ids(api(make_user('a_f', 'female')).get(DISCOVER)) == [women.id, every.id, men.id]
+
+
+def test_a_man_who_likes_shoes_still_gets_womens_shoes_last():
+    seller, shoes, tools = make_user('l_seller'), category('l-shoes'), category('l-tools')
+    women, every, men = shoes_for_each(seller, shoes)
+    drill = listing(seller, tools)
+    buyer = make_user('l_m', 'male')
+    UserCategoryAffinity.objects.create(user=buyer, category=shoes, score=5)
+    assert ids(api(buyer).get(DISCOVER)) == [men.id, every.id, drill.id, women.id]
+
+
+def test_opening_one_womens_pair_brings_womens_shoes_up_for_a_month():
+    seller, shoes, tools = make_user('v_seller'), category('v-shoes'), category('v-tools')
+    women, every, men = shoes_for_each(seller, shoes)
+    drill = listing(seller, tools)
+    buyer = make_user('v_m', 'male')
+    assert api(buyer).post(f'/api/listings/fixed/{women.id}/viewed/').status_code == 200
+    got = ids(api(buyer).get(DISCOVER))
+    assert got.index(women.id) < got.index(drill.id)
+
+    ListingView.objects.filter(user=buyer).update(viewed_at=timezone.now() - timedelta(days=31))
+    cache.clear()
+    assert ids(api(buyer).get(DISCOVER))[-1] == women.id
+
+
+def test_opening_mens_shoes_says_nothing_about_womens():
+    seller, shoes = make_user('m_seller'), category('m-shoes')
+    women, every, men = shoes_for_each(seller, shoes)
+    buyer = make_user('m_m', 'male')
+    api(buyer).post(f'/api/listings/fixed/{men.id}/viewed/')
+    assert ids(api(buyer).get(DISCOVER))[-1] == women.id
+
+
+def test_picking_the_whole_of_fashion_is_not_asking_for_womens_clothes():
+    """The interests picker offers only the roots."""
+    seller = make_user('r_seller')
+    fashion, tools = category('fashion'), category('r-tools')
+    mens = category('mens', audience='men', parent=fashion)
+    womens = category('womens', audience='women', parent=fashion)
+    dress, shirt = listing(seller, womens), listing(seller, mens)
+    drill = listing(seller, tools)
+    buyer = make_user('r_m', 'male')
+    UserCategoryAffinity.objects.create(user=buyer, category=fashion, score=5)
+    assert ids(api(buyer).get(DISCOVER)) == [shirt.id, drill.id, dress.id]
+    r = api(buyer).get('/api/listings/fixed/recommended/')
+    assert ids(r) == [shirt.id, drill.id, dress.id]
+
+    # Caring about women's clothing itself does ask for them.
+    UserCategoryAffinity.objects.create(user=buyer, category=womens, score=5)
+    cache.clear()
+    assert ids(api(buyer).get(DISCOVER))[-1] == drill.id
+
+
+def test_a_tagged_category_speaks_for_those_under_it():
+    seller = make_user('u_seller')
+    womens = category('u-womens', audience='women')
+    dresses, tools = category('u-dresses', parent=womens), category('u-tools')
+    dress, drill = listing(seller, dresses), listing(seller, tools)
+    buyer = make_user('u_m', 'male')
+    assert ids(api(buyer).get(DISCOVER)) == [drill.id, dress.id]
+    UserCategoryAffinity.objects.create(user=buyer, category=womens, score=5)
+    cache.clear()
+    assert ids(api(buyer).get(DISCOVER)) == [dress.id, drill.id]
+
+
+def test_the_sellers_choice_beats_the_category_for_everyone_included():
+    seller = make_user('b_seller')
+    womens = category('b-womens', audience='women')
+    silent = listing(seller, womens, title='فستان')
+    every = listing(seller, womens, title='وشاح', audience='all')
+    men = listing(seller, womens, title='بدلة', audience='men')
+    assert ids(api(make_user('b_m', 'male')).get(DISCOVER)) == [men.id, every.id, silent.id]
+
+
+def item_payload(cat, **over):
+    return {'title': 'حذاء', 'description': 'حذاء جلد', 'category': cat.id,
+            'condition': 'new', 'quantity': 5, **over}
+
+
+def test_the_seller_says_who_it_is_for_or_leaves_it():
+    seller, cat = make_user('w_seller'), category('w-shoes')
+    place(seller, 'Basra')
+    r = api(seller).post('/api/items/', item_payload(cat, audience='women'), format='json')
+    assert r.status_code == 201, r.data
+    assert r.data['data']['audience'] == 'women'
+    # An older app sends nothing: the item follows its category.
+    r = api(seller).post('/api/items/', item_payload(cat), format='json')
+    assert r.status_code == 201, r.data
+    assert Item.objects.get(pk=r.data['data']['id']).audience == ''
+    r = api(seller).post('/api/items/', item_payload(cat, audience='kids'), format='json')
+    assert r.status_code == 400
+
+
+def test_the_seller_changes_it_on_edit_and_other_edits_leave_it():
+    seller, cat = make_user('e_seller'), category('e-shoes')
+    item = listing(seller, cat, audience='women').item
+    url = f'/api/items/{item.id}/'
+    assert api(seller).patch(url, {'title': 'جديد'}, format='json').data['audience'] == 'women'
+    assert api(seller).patch(url, {'audience': 'all'}, format='json').data['audience'] == 'all'
+    item.refresh_from_db()
+    assert item.audience == 'all'
+
+
+def test_the_app_reads_the_tag_of_each_category():
+    category('t-women', audience='women')
+    category('t-all')
+    got = {c['slug']: c['audience'] for c in api().get('/api/categories/').data}
+    assert got['t-women'] == 'women' and got['t-all'] == 'all'
 
 
 # ── gender on the account ──────────────────────────────────────────────

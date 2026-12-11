@@ -221,6 +221,8 @@ class Location(models.Model):
         ordering = ['-is_primary', '-created_at']
         verbose_name = 'موقع'
         verbose_name_plural = 'المواقع والعناوين'
+        # The map asks for what stands between two latitudes and two longitudes.
+        indexes = [models.Index(fields=['latitude', 'longitude'], name='location_lat_lng')]
 
     def __str__(self):
         return f"{self.name} - {self.city}, {self.country}"
@@ -553,6 +555,13 @@ class Item(models.Model):
     min_order_quantity = models.PositiveIntegerField(
         default=1, validators=[MinValueValidator(1), MaxValueValidator(100000)],
         verbose_name='أقل كمية للطلب')
+    # لمن المنتج، كما اختار البائع. الفارغ = لم يختر، فيتبع تصنيفه
+    # (effective_audience): «حقائب» للجميع، و«ملابس نسائية» نسائي. ويغلب
+    # اختياره التصنيفَ ولو كان «للجميع». يُستعمل في الترتيب فقط، ولا يُخفى
+    # به منتج عن أحد (services.home_ranking).
+    audience = models.CharField(
+        'لمن المنتج', max_length=6, choices=Category.AUDIENCE_CHOICES, blank=True, default='',
+        help_text='فارغ = كتصنيفه. يظهر أولاً لمن اختير له ويتأخّر عند غيرهم، ولا يُخفى')
 
     # The axes a buyer picks along, e.g.
     #   [{"name": "اللون", "values": ["أحمر", "أزرق"]},
@@ -1164,6 +1173,7 @@ class ItemTransfer(models.Model):
             description=item.description,
             category=item.category,
             condition=item.condition,
+            audience=item.audience,
             quantity=self.quantity,
             current_location=item.current_location,
             status='draft',

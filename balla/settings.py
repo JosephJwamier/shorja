@@ -848,6 +848,14 @@ APK_DOWNLOAD_URL = os.environ.get('APK_DOWNLOAD_URL', '')
 APP_MIN_BUILD_ANDROID = int(os.environ.get('APP_MIN_BUILD_ANDROID', '0'))
 APP_MIN_BUILD_IOS = int(os.environ.get('APP_MIN_BUILD_IOS', '0'))
 
+# أرض الخريطة في التطبيق. MAP_PMTILES_URL رابط ملفّ خريطة العراق على R2
+# (كيف يُجدَّد: infra/map/README.md)؛ فارغاً تُرسم الخريطة من صور
+# MAP_RASTER_URL. كلاهما يصل التطبيق مع /api/app/version/، فالرجوع إلى
+# OpenStreetMap عند أي عطب سطرٌ هنا وإعادة تشغيل.
+MAP_PMTILES_URL = os.environ.get('MAP_PMTILES_URL', '')
+MAP_RASTER_URL = os.environ.get(
+    'MAP_RASTER_URL', 'https://tile.openstreetmap.org/{z}/{x}/{y}.png')
+
 REELS_PUBLIC_BASE_URL = (
     os.environ.get('REELS_PUBLIC_BASE_URL')
     or os.environ.get('BUNNYCDN_PULL_ZONE_BASE_URL', '')

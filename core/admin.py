@@ -515,8 +515,8 @@ class ItemVariantInline(TabularInline):
 
 @admin.register(Item)
 class ItemAdmin(ModelAdmin):
-    list_display = ('title', 'owner', 'category', 'status', 'condition', 'quantity', 'warranty_days', 'sold_count', 'rating', 'created_at')
-    list_filter = ('status', 'condition', 'category', 'is_daily_deal', 'ships_from_abroad')
+    list_display = ('title', 'owner', 'category', 'audience', 'status', 'condition', 'quantity', 'warranty_days', 'sold_count', 'rating', 'created_at')
+    list_filter = ('status', 'condition', 'audience', 'category', 'is_daily_deal', 'ships_from_abroad')
     search_fields = ('title', 'name_ar', 'owner__username')
     raw_id_fields = ('owner', 'current_holder', 'current_location', 'category',
                      'abroad_receiving_location')

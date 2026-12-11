@@ -382,6 +382,8 @@ def test_transfer_takes_stock_from_the_named_variant_and_copies_its_label():
     UserStore.objects.create(user=reseller, name='s2')
     get_or_create_wallet(reseller).credit(Decimal('10000.00'))
     item, red, blue = make_optioned_item(owner)
+    item.audience = 'women'
+    item.save(update_fields=['audience'])
 
     transfer = ItemTransfer.objects.create(
         from_user=owner, to_user=reseller, item=item, variant=blue, quantity=3,
@@ -394,6 +396,7 @@ def test_transfer_takes_stock_from_the_named_variant_and_copies_its_label():
     assert item.quantity == 3
 
     copy = transfer.resulting_item
+    assert copy.audience == 'women'
     assert copy.variants.count() == 1
     assert copy.default_variant.attributes == {'اللون': 'أزرق'}
     assert copy.default_variant.quantity == 3

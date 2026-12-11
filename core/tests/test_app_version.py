@@ -16,8 +16,15 @@ def test_android_is_the_default_platform(settings):
     settings.APP_MIN_BUILD_ANDROID = 7
     settings.PLAY_STORE_URL = 'https://play.google.com/store/apps/details?id=x'
     body = APIClient().get(URL).json()
-    assert body == {'platform': 'android', 'min_build': 7,
-                    'store_url': settings.PLAY_STORE_URL}
+    assert (body['platform'], body['min_build'], body['store_url']) == (
+        'android', 7, settings.PLAY_STORE_URL)
+
+
+def test_the_app_is_told_where_the_map_is_drawn_from(settings):
+    settings.MAP_PMTILES_URL = 'https://media.example.com/maps/iraq.pmtiles'
+    settings.MAP_RASTER_URL = 'https://tile.example.org/{z}/{x}/{y}.png'
+    assert APIClient().get(URL).json()['map'] == {
+        'pmtiles': settings.MAP_PMTILES_URL, 'raster': settings.MAP_RASTER_URL}
 
 
 def test_ios_gets_its_own_floor_and_store(settings):

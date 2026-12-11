@@ -2,7 +2,7 @@
 
 from django.urls import path, include
 
-from . import app_version_views
+from . import app_version_views, map_views
 
 from rest_framework.routers import DefaultRouter
 
@@ -73,6 +73,11 @@ urlpatterns = [
     path('', include(router.urls)),
 
     path('app/version/', app_version_views.app_version, name='app-version'),
+
+    # The map: what is in view, and the list behind a circle of one spot.
+    path('map/', map_views.map_area, name='map-area'),
+    path('map/items/', map_views.map_items, name='map-items'),
+    path('map/stores/', map_views.map_stores, name='map-stores'),
 
     # Payments. Not a ViewSet: the webhook and the browser-return endpoint are
     # unauthenticated and have nothing to do with a resource's CRUD surface,

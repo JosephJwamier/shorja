@@ -361,6 +361,10 @@ class CategorySerializer(serializers.ModelSerializer):
         fields = [
             'id', 'name', 'name_ar', 'slug', 'parent', 'icon',
             'image', 'image_url', 'order', 'is_active', 'has_products',
+            # Its own tag, not the inherited one: an item embeds its category,
+            # and walking up to the parent there is a query per item. The app
+            # has both levels in hand when it needs the inherited one.
+            'audience',
         ]
         extra_kwargs = {'image': {'write_only': True}}
 
@@ -720,12 +724,16 @@ class ItemSerializer(serializers.ModelSerializer):
     abroad_receiving_location_id = serializers.IntegerField(
         write_only=True, required=False, allow_null=True)
     abroad_receiving_location = serializers.SerializerMethodField()
+    # Moving the item from the edit screen. Read-only `current_location`
+    # answers where it is; this is the way to change it.
+    current_location_id = serializers.IntegerField(write_only=True, required=False)
 
     class Meta:
         model = Item
         fields = [
             'id', 'owner', 'current_holder', 'title', 'name_ar', 'description',
             'category', 'category_id', 'condition', 'quantity', 'min_order_quantity', 'status',
+            'audience',
             'options', 'variants',
             'ships_from_abroad', 'origin_country', 'abroad_min_days', 'abroad_max_days',
             'abroad_receiving_location_id', 'abroad_receiving_location', 'abroad',
@@ -733,7 +741,7 @@ class ItemSerializer(serializers.ModelSerializer):
             'price', 'original_price', 'discount_percentage', 'listing_type',
             'rating', 'sold_count', 'total_reviews',
             'is_daily_deal', 'is_favorited',
-            'current_location', 'location_history', 'images',
+            'current_location', 'current_location_id', 'location_history', 'images',
             'distance_km', 'created_at', 'updated_at', 'representative_info'
         ]
         # is_daily_deal is the platform's pick, made in the admin.
@@ -741,10 +749,26 @@ class ItemSerializer(serializers.ModelSerializer):
                             'rating', 'sold_count', 'is_daily_deal']
 
     def to_internal_value(self, data):
-        return super().to_internal_value(decode_json_form_fields(data))
+        data = decode_json_form_fields(data)
+        # The app's edit screen sends the section as `category`, as the add
+        # screen does. Here `category` is the nested read-only answer, so the
+        # value was dropped without a word and the seller told it was saved.
+        # Builds already in people's hands still send it that way.
+        if 'category_id' not in data and isinstance(data.get('category'), (str, int)):
+            data['category_id'] = data.pop('category')
+        return super().to_internal_value(data)
 
     def validate_description(self, value):
         return check_description(value)
+
+    def validate_current_location_id(self, value):
+        """The seller's own saved places only: an item shows its location's pin
+        to everyone, so someone else's id would publish where they live."""
+        request = self.context.get('request')
+        if not Location.objects.filter(
+                id=value, user=getattr(request, 'user', None), is_active=True).exists():
+            raise serializers.ValidationError('العنوان غير موجود')
+        return value
 
     def validate(self, attrs):
         # Options and the variant table travel together: changing the axes
@@ -791,7 +815,16 @@ class ItemSerializer(serializers.ModelSerializer):
         variants = validated_data.pop('variants', None)
         options_given = 'options' in validated_data
         quantity = validated_data.pop('quantity', None)
+        moved_to = validated_data.pop('current_location_id', None)
         item = super().update(instance, validated_data)
+
+        if moved_to is not None and item.current_location_id != moved_to:
+            # Kept in the item's trail like a move from «تحديث الموقع».
+            request = self.context.get('request')
+            ItemLocationHistory.objects.create(
+                item=item, location_id=moved_to, moved_by=getattr(request, 'user', None))
+            item.current_location_id = moved_to
+            item.save(update_fields=['current_location'])
 
         if options_given:
             if not item.options:
@@ -887,7 +920,7 @@ class ItemCreateSerializer(serializers.ModelSerializer):
     class Meta:
         model = Item
         fields = ['title', 'description', 'category', 'condition', 'quantity',
-                  'min_order_quantity',
+                  'min_order_quantity', 'audience',
                   'package_size', 'warranty_days', 'current_location_id',
                   'options', 'variants',
                   'ships_from_abroad', 'origin_country', 'abroad_min_days',
