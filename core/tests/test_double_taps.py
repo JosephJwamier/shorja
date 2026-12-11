@@ -135,6 +135,15 @@ def test_cancel_vs_release(w):
     assert 500 not in o and total() == b + P, (o, r.status, total() - b)
 
 
+def test_release_twice(w):
+    r = paid(w); b = total()
+    o = race(*[post(w.buyer, f'/api/reservations/{r.id}/approve_and_release_payment/')] * 2)
+    r.refresh_from_db()
+    assert sorted(o) in ([200, 400], [200, 409]) and r.payment_released_to_seller, o
+    # Wallets only: the price leaves escrow for the seller once, not twice.
+    assert total() == b + P, total() - b
+
+
 def test_bids(w):
     i = Item.objects.create(owner=w.seller, current_holder=w.seller, title='t', description='d', category=w.cat, condition='new', quantity=1, status='active')
     a = AuctionListing.objects.create(item=i, starting_price=1000, current_price=1000, minimum_increment=1, bid_deposit=500, start_time=timezone.now() - timedelta(days=1), end_time=timezone.now() + timedelta(days=1), status='active')

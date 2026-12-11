@@ -5644,6 +5644,20 @@ class ReservationViewSet(mixins.RetrieveModelMixin,
 
         try:
             with transaction.atomic():
+                # Read again, locked. The checks above ran on an unlocked copy:
+                # a seller's «إلغاء» or the buyer's own «فتح نزاع» landing in
+                # the same instant locked the order, changed it and committed,
+                # and this press then wrote its stale copy over theirs — the
+                # buyer refunded and the seller paid, or the money released
+                # under an open dispute. Now the second one waits, then sees.
+                reservation = Reservation.objects.select_for_update().get(pk=reservation.pk)
+                if (reservation.status not in ('completed', 'confirmed')
+                        or reservation.payment_released_to_seller
+                        or reservation.disputes.filter(status__in=['open', 'investigating']).exists()):
+                    return Response({
+                        'success': False,
+                        'message': 'تغيّرت حالة الطلب للتوّ — حدّث الصفحة',
+                    }, status=status.HTTP_409_CONFLICT)
                 # Buyer confirming receipt is what settles the sale — move
                 # past 'completed' into the final 'confirmed' state.
                 _mark_reservation_received(reservation)
@@ -6918,6 +6932,13 @@ class DisputeViewSet(viewsets.ModelViewSet):
                         return Response({
                             'success': False,
                             'message': 'يوجد نزاع على هذا الطلب مسبقاً'
+                        }, status=status.HTTP_400_BAD_REQUEST)
+                    # Checked above on an unlocked copy: «تم التأكد من المنتج»
+                    # may have landed since, and the money with it.
+                    if reservation.buyer_approved:
+                        return Response({
+                            'success': False,
+                            'message': 'أكّد المشتري سلامة المنتج فانتهى ضمانه، ولا يمكن فتح نزاع على هذا الطلب'
                         }, status=status.HTTP_400_BAD_REQUEST)
                     # A decided complaint re-filed for ever keeps the seller's
                     # money and the admins' queue hostage.
